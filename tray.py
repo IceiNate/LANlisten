@@ -3,7 +3,9 @@
 Icon color is the state: green = listening, yellow = paused, red = error,
 gray = starting / stopped. The "Adjust subtitle box" entry is checkable, and
 "Display content" is a radio group (source + translation / source only /
-translation only).
+translation only). "Clear log" truncates the log in place; an error state that
+carries a message also raises one tray balloon (backends without balloons just
+skip it silently).
 """
 from __future__ import annotations
 
@@ -73,12 +75,13 @@ class Tray:
     def __init__(self, on_toggle, on_clear, on_quit, on_adjust, on_orig,
                  on_settings, on_open_log, on_open_dir, state="boot", on_hist=None,
                  on_transcripts=None, on_live=None, on_mode=None, on_hotwords=None,
-                 on_obs=None):
+                 on_obs=None, on_clear_log=None):
         self.on_hist = on_hist or (lambda: None)
         self.on_transcripts = on_transcripts or (lambda: None)
         self.on_live = on_live or (lambda: None)
         self.on_hotwords = on_hotwords or (lambda: None)
         self.on_obs = on_obs or (lambda: None)
+        self.on_clear_log = on_clear_log or (lambda: None)
         self.hist = True
         self.on_toggle = on_toggle
         self.on_clear = on_clear
@@ -96,12 +99,18 @@ class Tray:
         self.adjust = False
         self.mode = "both"
         self.show_orig = True
+        # Last error text: it goes into the tooltip, and the same text is never ballooned twice in a row
+        self.err_msg = ""
+        self._notified = ""
         self._started = threading.Event()
         self.icon = pystray.Icon(APP, make_icon(state), self._title(),
                                  menu=self._build_menu())
 
     def _title(self) -> str:
         base = STATE_TEXT.get(self.state, "启动中")
+        if self.state == "error" and self.err_msg:
+            why = self.err_msg if len(self.err_msg) <= 40 else self.err_msg[:39] + "…"
+            return f"{APP} · {base} · {why}"
         if self.count and self.state == "running":
             return f"{APP} · {base} · 已识别 {self.count} 句"
         return f"{APP} · {base}"
@@ -131,6 +140,7 @@ class Tray:
             pystray.MenuItem("编辑热词", lambda i, it: self.on_hotwords()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("打开日志", lambda i, it: self.on_open_log()),
+            pystray.MenuItem("清空日志", lambda i, it: self._clear_log()),
             pystray.MenuItem("打开配置文件夹", lambda i, it: self.on_open_dir()),
             pystray.MenuItem("打开字幕文件夹", lambda i, it: self.on_transcripts()),
             pystray.MenuItem("实时全文（Markdown）", lambda i, it: self.on_live()),
@@ -145,16 +155,41 @@ class Tray:
         self.on_toggle(self.paused)
 
     # ---- External calls ----
-    def set_state(self, state: str):
+    def set_state(self, state: str, msg=None):
+        """Switch the icon (red for "error") and, for a new error, raise one tray balloon.
+
+        ``msg`` goes into the tooltip; the balloon is sent only when the text differs from
+        the last one we announced, so a polling caller cannot spam the user.
+        """
         if state not in COLORS:
             state = "boot"
         self.state = state
+        if state == "error":
+            self.err_msg = str(msg or "").strip()
+        else:
+            self.err_msg = ""
         try:
             self.icon.icon = make_icon(state)
             self.icon.title = self._title()
             self.icon.update_menu()
         except Exception:  # noqa: BLE001
             pass
+        if state == "error" and self.err_msg:
+            if self.err_msg != self._notified:
+                self._notified = self.err_msg
+                self.notify(self.err_msg, f"{APP} · 出错")
+        else:
+            self._notified = ""
+
+    def _clear_log(self, icon=None, item=None):
+        """Tray entry: let the app truncate the log; a missing callback is simply a no-op."""
+        fn = self.on_clear_log
+        if not callable(fn):
+            return
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            print(f"[tray] 清空日志失败: {e}", flush=True)
 
     def set_count(self, n: int):
         self.count = n

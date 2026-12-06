@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import os
 import queue
 import re
+import shutil
 import sys
 import threading
 import time
@@ -51,6 +53,27 @@ DBG = bool(os.environ.get("LANLISTEN_DEBUG"))
 MIN_PARTIAL_CHARS = 5
 SILENCE_MS = 320
 APP = "LANlisten"
+# 日志轮转上限（MB）：_redirect_log() 在 C.load() 之前执行，读不到配置，只能用常量
+LOG_MAX_MB = 5
+# 统计样本上限：partial/asr/mt/e2e 是纯 append，长时间挂机（几万句）会一直涨
+STATS_MAX = 20000
+
+
+def _optional_kw(fn, name: str, value) -> dict:
+    """只在 ``fn`` 认识这个关键字时返回 ``{name: value}``，否则返回空字典。
+
+    capture.py 的 on_error、tray.py 的 on_clear_log 由并行协作者实现：在它们落地前
+    把关键字硬塞进去会让启动直接 TypeError。这里问一次签名，不支持就静默降级，
+    等对方合并后同样的调用会自动接上（也接受 **kwargs 形式）。
+    """
+    try:
+        params = inspect.signature(fn).parameters
+        if name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD
+                                 for p in params.values()):
+            return {name: value}
+    except (TypeError, ValueError):
+        pass
+    return {}
 
 
 def _norm(s: str) -> str:
@@ -155,6 +178,8 @@ class Pipeline:
         # waits for it so the event loop is not torn down under an in-flight request.
         self._mt_drained = threading.Event()
         self._last_mt: tuple[str, str] | None = None
+        # 翻译后端整体失败只提示一次，避免每句弹一次同样的错
+        self._mt_err_notified = False
         # Completed translation of the previous sentence: keep showing it during partials so the box height doesn't jump
         self._last_out = ""; self._last_src = ""
         self._reused = 0
@@ -170,6 +195,8 @@ class Pipeline:
         self._prev_end = 0.0
         self._cue_init = False
         self.session_dir = None
+        # 字幕目录建不出来（权限/磁盘满）时置真：之后不再每句按新时间戳重试建目录
+        self._session_failed = False
         self.live: LiveView | None = None
         # OBS 干净字幕源（obs.py）：状态一直在，HTTP 服务按配置起停
         self.obs_state = obs.ObsState()
@@ -180,6 +207,19 @@ class Pipeline:
         self.paused = False
         self._dbg_frames = os.environ.get("LANLISTEN_DEBUG_FRAMES") or None
         self._dbg_n = 0
+
+    # ---------------- Stats ----------------
+    def _push_stat(self, key: str, value) -> None:
+        """往统计列表追加一个样本，超过 STATS_MAX 就砍掉前半，只留最近一半。
+
+        这些列表只用于退出时算均值/分位数；无上限的话，挂一夜就是几十万个 float。
+        """
+        xs = self.stats.get(key)
+        if xs is None:
+            return
+        xs.append(value)
+        if len(xs) > STATS_MAX:
+            del xs[:len(xs) - STATS_MAX // 2]
 
     # ---------------- Startup ----------------
     def boot(self, file_path: str | None = None, speed: float = 1.0):
@@ -243,8 +283,17 @@ class Pipeline:
         if not bool(self.cfg.get("obs_source", True)):
             return
         if self.obs_server is None:
+            tok = str(self.cfg.get("obs_token") or "")
             self.obs_server = obs.ObsServer(self.obs_state,
-                                            port=int(self.cfg.get("obs_port") or 8765))
+                                            port=int(self.cfg.get("obs_port") or 8765),
+                                            token=tok)
+            if not tok:
+                # 第一次运行：把令牌存进 settings.json，粘进 OBS 的地址重启后依然有效
+                self.cfg["obs_token"] = self.obs_server.token
+                try:
+                    C.save(self.cfg)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[obs] 令牌保存失败: {e}", flush=True)
         if self.obs_server.running or self.obs_server.start():
             print(f"[obs] 供 OBS 使用：{self.obs_server.url()}", flush=True)
         else:
@@ -313,7 +362,20 @@ class Pipeline:
                                on_frame=self._on_frame, verbose=False,
                                mic_mode=mic_mode,
                                mic_device=self.cfg.get("mic_device") or None,
-                               mic_gain=self.cfg.get("mic_gain") or 1.0)
+                               mic_gain=self.cfg.get("mic_gain") or 1.0,
+                               # 采集失败/掉线时回调一次（capture.py 支持后自动接上）
+                               **_optional_kw(LoopbackCapture, "on_error",
+                                              self._on_capture_error))
+
+    def _on_capture_error(self, msg):
+        """采集链路断了（设备被拔/驱动重置）：说清楚，别让字幕就那样空着。"""
+        msg = str(msg or "未知错误")
+        print(f"[capture] 采集中断: {msg}", flush=True)
+        self._state("error", f"采集中断：{msg}")
+        try:
+            self.overlay.set_subtitle("", "采集中断：" + msg, provisional=True)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _start_file(self, path: str, speed: float = 1.0):
         import soundfile as sf
@@ -386,6 +448,37 @@ class Pipeline:
         self._utt_last_hyp = ""
         self._last_out = ""; self._last_src = ""
 
+    def _restart_capture(self):
+        """重建采集设备，让 mic_mode / mic_device / mic_gain 真正生效。
+
+        以前 apply_settings 只是把这三个键存进 cfg，正在跑的采集流还是老设备，
+        界面上改了没有任何反应也没有提示，等于设置失效。
+        """
+        cap = self.cap
+        if cap is None:
+            # 文件模式（--file）没有实时采集，只存配置
+            print("[capture] 文件模式，麦克风设置已保存（下次监听生效）", flush=True)
+            return
+        try:
+            started = getattr(cap, "started", None)
+            if started is None or started.is_set():
+                try:
+                    cap.stop()
+                except Exception as e:  # noqa: BLE001
+                    print(f"[capture] 停止旧采集失败: {e}", flush=True)
+            new = self._make_capture()
+            self.cap = new
+            new.start()
+            if not new.started.wait(6.0):
+                raise RuntimeError(getattr(new, "err", "") or "采集未就绪")
+            print(f"[capture] 麦克风设置已生效：mode={self.cfg.get('mic_mode') or 'off'} "
+                  f"device={self.cfg.get('mic_device') or '默认'} "
+                  f"gain={self.cfg.get('mic_gain') or 1.0}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            # 重建失败不能把整个程序带走：说清楚，等用户再改一次
+            print(f"[capture] 麦克风设置未能生效: {e}", flush=True)
+            self._state("error", f"麦克风设置未能生效：{e}")
+
     def apply_settings(self, patch: dict):
         # Older callers only send show_original; fold it into the display mode
         if "subtitle_mode" not in patch and "show_original" in patch:
@@ -415,6 +508,10 @@ class Pipeline:
                   "target_langs", "asr_max_engines"):
             if k in patch and patch[k] is not None:
                 self.cfg[k] = patch[k]
+        if any(k in patch and patch[k] is not None
+               for k in ("mic_mode", "mic_device", "mic_gain")):
+            # 这三项只存配置不会改变正在跑的采集流，必须重建设备
+            self._restart_capture()
         self.cfg["show_original"] = self.cfg.get("subtitle_mode", "both") in ("both", "orig")
         # Draft cadence can be retuned live; no need to rebuild the segmenter
         self.tick_ms = max(20, int(self.cfg.get("tick_ms") or 100))
@@ -576,9 +673,9 @@ class Pipeline:
             self._obs_push("partial", text, "")
             # Cadence instrumentation: how often a new draft actually reaches the screen
             now = time.perf_counter()
-            self.stats["partial"].append(res["ms"])
+            self._push_stat("partial", res["ms"])
             if self._last_partial_emit:
-                self.stats["partial_gap"].append(now - self._last_partial_emit)
+                self._push_stat("partial_gap", now - self._last_partial_emit)
             self._last_partial_emit = now
             # Don't translate mid-sentence: saves tokens, keeps the translation stable, no latency cost
             if orig_only or not self.cfg.get("translate_partial", False):
@@ -591,7 +688,7 @@ class Pipeline:
             self._utt_committed = ""
             self._utt_last_hyp = ""
             self.stats["seg"] += 1
-            self.stats["asr"].append(res["ms"])
+            self._push_stat("asr", res["ms"])
 
         lang = res.get("lang") or self.cfg.get("lang") or "en"
         dur = (len(audio) / 16000.0) if (kind == "final" and audio is not None) else 0.0
@@ -665,7 +762,14 @@ class Pipeline:
         # has moved past the sentence, so the line is dropped instead of shown late.
         if isinstance(out, dict):
             self.dropped += 1
-            print(f"[mt] 跳过（画面已越过这一句）: {text}", flush=True)
+            # 正文不进日志（打包版的 stdout 就是 LANlisten.log）
+            print("[mt] 跳过（画面已越过这一句）", flush=True)
+            return
+        if out is None:
+            # 翻译后端整体不可用时是静默失败：字幕只剩原文，用户不知道为什么
+            if not self._mt_err_notified:
+                self._mt_err_notified = True
+                self._state("error", "[mt] 翻译失败，字幕只显示原文")
             return
         if not out:
             return
@@ -688,15 +792,17 @@ class Pipeline:
         self._last_src = text
         self._last_out = out
         e2e = (time.perf_counter() - t_recv) * 1000 + self.silence_ms
-        self.stats["e2e"].append(e2e)
+        self._push_stat("e2e", e2e)
         if out:
-            self.stats["mt"].append(mt_ms)
-        arrow = f"   =>   {out}" if out else ""
-        cost = f"切句 0.3 + ASR {asr_ms/1000:.2f}"
+            self._push_stat("mt", mt_ms)
+        # 这一行会落进 %APPDATA%\LANlisten\LANlisten.log：只写耗时，字幕正文一律不写
+        cost = f"切句 0.3s + ASR {asr_ms/1000:.2f}s"
         if out:
-            cost += f" + 译 {mt_ms/1000:.2f}"
-        print(f"[{self.stats['seg']:03d}] ({lang}) {text}{arrow}"
-              f"   [总 {e2e/1000:.2f}s = {cost}]", flush=True)
+            cost += f" + 译 {mt_ms/1000:.2f}s"
+        print(f"[{self.stats['seg']:03d}] ({lang}) {cost} + 端到端 {e2e/1000:.2f}s",
+              flush=True)
+        if DBG:
+            print(f"[dbg] {text}" + (f"   =>   {out}" if out else ""), flush=True)
         self.overlay.set_subtitle(text, out, provisional=False)
         self._obs_push("final", text, out)
         self._save_transcript(lang, text, out)
@@ -709,12 +815,24 @@ class Pipeline:
                 pass
 
     def _session_dir(self):
-        """Subtitle directory for this run: transcripts/2026-12-06_143012/"""
-        if self.session_dir is None:
+        """Subtitle directory for this run: transcripts/2026-12-06_143012/
+
+        建不出来时返回 None 并记住失败：以前每写一句都会拿新时间戳再建一次目录，
+        权限不足或磁盘满时会不停重试、不停失败，日志被刷满。调用方都要能容忍 None。
+        """
+        if self.session_dir is not None:
+            return self.session_dir
+        if self._session_failed:
+            return None
+        try:
             d = C.data_dir() / "transcripts" / time.strftime("%Y-%m-%d_%H%M%S")
             d.mkdir(parents=True, exist_ok=True)
-            self.session_dir = d
-            self.live = LiveView(d)
+        except Exception as e:  # noqa: BLE001
+            self._session_failed = True
+            print(f"[transcript] 建不了字幕目录，本次不再写文件: {e}", flush=True)
+            return None
+        self.session_dir = d
+        self.live = LiveView(d)
         return self.session_dir
 
     def _save_transcript(self, lang: str, src: str, dst: str):
@@ -728,7 +846,10 @@ class Pipeline:
             return
         t = time.time()
         try:
-            p = self._session_dir() / "transcript.txt"
+            d = self._session_dir()
+            if d is None:
+                return
+            p = d / "transcript.txt"
             with open(p, "a", encoding="utf-8", buffering=1) as f:
                 f.write(f"[{time.strftime('%H:%M:%S')}] ({lang}) {text or trans}\n")
                 if text and trans:
@@ -741,10 +862,15 @@ class Pipeline:
 
     def _save_cues(self, lang: str, src: str, dst: str, t_recv: float, dur: float = 0.0):
         """Write each sentence as SRT + VTT (one set per run, timed from this launch)."""
+        # save_transcript 是总开关：PRIVACY.md 承诺它为 false 时一个字节都不写
+        if not self.cfg.get("save_transcript", True):
+            return
         if not self.cfg.get("save_subtitle_file", True):
             return
         try:
             d = self._session_dir()
+            if d is None:
+                return
             sp, vp = d / "subtitle.srt", d / "subtitle.vtt"
             if not self._cue_init:
                 self._cue_init = True
@@ -1001,6 +1127,12 @@ def _redirect_log():
     try:
         p = C.log_path()
         p.parent.mkdir(parents=True, exist_ok=True)
+        # 此时还没读配置，只能用常量上限：超过 LOG_MAX_MB 就把旧日志挪成 .1（覆盖上一份）
+        try:
+            if p.exists() and p.stat().st_size > LOG_MAX_MB * 1024 * 1024:
+                os.replace(p, p.with_name(p.name + ".1"))
+        except Exception:  # noqa: BLE001
+            pass  # 轮转失败不该连日志都写不了
         f = open(p, "a", encoding="utf-8", buffering=1)
     except Exception:  # noqa: BLE001
         f = _Null()
@@ -1137,6 +1269,8 @@ class App:
             on_live=self.open_live_text,
             on_obs=self.copy_obs_url,
             state="boot",
+            # 托盘「清空日志」菜单项（tray.py 支持后自动接上）
+            **_optional_kw(Tray, "on_clear_log", self.clear_log),
         )
         mode = str(self.cfg.get("subtitle_mode") or "both")
         self.tray.mode = mode if mode in ("both", "orig", "trans") else "both"
@@ -1162,6 +1296,27 @@ class App:
         except Exception as e:  # noqa: BLE001
             print(f"[ui] 打开日志失败: {e}", flush=True)
 
+    def clear_log(self):
+        """清空 %APPDATA%\\LANlisten\\LANlisten.log（托盘菜单与 clear_log_on_exit 共用）。
+
+        打包版里 sys.stdout 就指向这个文件，不能关掉别人正在用的句柄：先 flush，
+        再用 "w" 截断即可（追加模式打开的句柄在截断后仍能继续写）。日志只有耗时统计，
+        不含字幕正文，所以清空是安全的。
+        """
+        try:
+            for s in (sys.stdout, sys.stderr):
+                try:
+                    s.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+            p = C.log_path()
+            with open(p, "w", encoding="utf-8"):
+                pass
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(f"[log] 清空日志失败: {e}", flush=True)
+            return False
+
     def open_data_dir(self):
         try:
             os.startfile(str(C.data_dir()))  # noqa: S606
@@ -1171,8 +1326,11 @@ class App:
     def open_transcripts(self):
         """Open this run's transcript folder, creating it even before the first sentence."""
         try:
-            d = self.pipeline._session_dir() if self.pipeline else C.data_dir() / "transcripts"
-            d.mkdir(parents=True, exist_ok=True)
+            d = self.pipeline._session_dir() if self.pipeline else None
+            if d is None:
+                # 目录建不出来或还在启动：退回到 transcripts 根目录
+                d = C.data_dir() / "transcripts"
+                d.mkdir(parents=True, exist_ok=True)
             os.startfile(str(d))  # noqa: S606
         except Exception as e:  # noqa: BLE001
             print(f"[ui] 打开字幕文件夹失败: {e}", flush=True)
@@ -1216,9 +1374,13 @@ class App:
     def open_live_text(self):
         """Open the auto-refreshing full-text view; a browser needs HTML, not raw Markdown."""
         try:
-            d = self.pipeline._session_dir() if self.pipeline else C.data_dir() / "transcripts"
+            d = self.pipeline._session_dir() if self.pipeline else None
             view = self.pipeline.live if self.pipeline else None
             if view is None:
+                if d is None:
+                    # 本次还没建目录（或建失败）：退回到 transcripts 根目录
+                    d = C.data_dir() / "transcripts"
+                    d.mkdir(parents=True, exist_ok=True)
                 view = LiveView(d)
             p = view.ensure()
             os.startfile(str(p))  # noqa: S606
@@ -1226,6 +1388,43 @@ class App:
             print(f"[ui] 打开实时全文失败: {e}", flush=True)
 
     # ---- Run ----
+    def _prune_transcripts(self):
+        """按 transcript_keep_days 删掉过期会话目录（0 = 永久保留）。
+
+        每次启动建一个 transcripts\\<时间戳>\\，一年下来就是几千个目录、几百 MB 明文。
+        保留期为正数时在启动阶段清一次；这里绝不能挡住启动，所以任何异常只留一行警告。
+        """
+        try:
+            keep = int(self.cfg.get("transcript_keep_days") or 0)
+        except (TypeError, ValueError):
+            keep = 0
+        if keep <= 0:
+            return
+        try:
+            root = C.data_dir() / "transcripts"
+            if not root.is_dir():
+                return
+            cutoff = time.time() - keep * 86400
+            gone = 0
+            for d in root.iterdir():
+                if not d.is_dir():
+                    continue
+                # 目录名就是启动时间（本地时区），比 mtime 可靠：复制/移动不会改名字
+                try:
+                    stamp = time.mktime(time.strptime(d.name, "%Y-%m-%d_%H%M%S"))
+                except (ValueError, OverflowError, OSError):
+                    try:
+                        stamp = d.stat().st_mtime
+                    except OSError:
+                        continue
+                if stamp < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
+                    gone += 1
+            if gone:
+                print(f"[transcript] 清理 {gone} 个过期会话目录（保留 {keep} 天）", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[transcript] 清理过期目录失败: {e}", flush=True)
+
     def run(self) -> int:
         self.overlay = SubtitleOverlay(self.cfg, save_cb=self.save_soon,
                                        on_adjust_change=self.on_adjust_change)
@@ -1236,6 +1435,8 @@ class App:
 
         self.pipeline = Pipeline(self.cfg, self.overlay,
                                  on_state=self.on_state, on_seg=self.on_seg)
+        # 启动前清一次过期会话目录；放在主线程，避免和 _boot 线程里的落盘抢目录
+        self._prune_transcripts()
         self.pipeline.boot(file_path=self.args.file, speed=self.args.speed)
         self.pipeline.exit_after_file = bool(self.args.file)
         self._start_hotkeys()
@@ -1273,6 +1474,12 @@ class App:
             print(f"[hotkey] 已注册: {', '.join(m.ok)}", flush=True)
         for why in m.failed:
             print(f"[hotkey] 未注册 {why}", flush=True)
+        if m.failed:
+            # 热键不生效是静默失败：用户按了没反应，只能靠这里说出来
+            try:
+                self.on_state("error", "热键未注册：" + ", ".join(m.failed))
+            except Exception:  # noqa: BLE001
+                pass
 
     def _hk_pause(self):
         if not self.pipeline:
@@ -1362,6 +1569,9 @@ class App:
             pass
         self._ask_keep_transcript()
         self.save_now()
+        if self.cfg.get("clear_log_on_exit"):
+            # 清空后不再写重要内容，只留下下面这行收尾标记
+            self.clear_log()
         print("[app] 已退出", flush=True)
 
 
