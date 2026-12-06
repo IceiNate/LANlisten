@@ -29,6 +29,12 @@ tmp*/
 # Local test harness (hard-codes absolute paths from the dev machine)
 tests/
 
+# Multi-session coordination notes and ad-hoc source backups (internal only:
+# these quote absolute dev paths and must never reach the public repo)
+COORDINATION*.md
+.backup_head/
+_stash_*/
+
 # Editors / OS
 .vscode/
 .idea/
