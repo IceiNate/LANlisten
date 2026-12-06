@@ -315,6 +315,9 @@ LANlisten.exe --process PotPlayerMini
 - 规则可以带标点和符号，不会在句末被截断（`Wi-Fi`）。
 - 上限 500 条，超出部分忽略。
 
+规则也可以直接写进 `%APPDATA%\LANlisten\settings.json`，和文件里的合并：
+`hotwords`（字符串列表，等同只写一个词）与 `replace_rules`（`{"错": "对"}` 或 `[["错", "对"]]`，等同 `错=对`）。文件更适合日常维护，配置项适合随配置一起分发。
+
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `hotword_fuzzy` | `true` | 是否启用模糊修复 |

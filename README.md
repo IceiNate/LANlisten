@@ -164,6 +164,8 @@ Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable fro
 | `hotword_fuzzy_sim` | `0.70` | similarity threshold for that repair; raise it if it starts eating real words |
 | `hotkeys` | five defaults | global hotkeys, see below; `{}` turns them off |
 
+Rules can also live in `%APPDATA%\LANlisten\settings.json` and are merged with the file: `hotwords` (list of strings, same as a bare word) and `replace_rules` (`{"wrong": "right"}` or `[["wrong", "right"]]`, same as `wrong=right`). The file is easier to maintain; the keys travel with your config.
+
 ### Hotword dictionary
 
 Tray → **Edit hotwords**, or edit `%APPDATA%\LANlisten\hotwords.txt` directly. A change applies to the
