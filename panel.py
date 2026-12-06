@@ -1,0 +1,273 @@
+"""LANlisten settings panel (tkinter).
+
+A persistent hidden Tk root window; all widget operations run on the tk thread,
+and other threads post commands through a queue.
+"""
+from __future__ import annotations
+
+import queue
+import threading
+import tkinter as tk
+from tkinter import ttk
+
+BG = "#16181D"
+CARD = "#1E2128"
+FG = "#E8EAEE"
+SUB = "#8B93A1"
+ACC = "#4C9AFF"
+
+LANGS = [("自动识别", "auto"), ("日语", "ja"), ("英语", "en"), ("韩语", "ko"), ("中文", "zh")]
+
+
+class Panel:
+    def __init__(self, on_change, on_adjust, title="LANlisten 设置"):
+        self.on_change = on_change
+        self.on_adjust = on_adjust
+        self.title = title
+        self.q: queue.Queue = queue.Queue()
+        self.root = None
+        self.win = None
+        self._loading = False
+        self._built = False
+        self._thread = None
+
+    # ---------- Public interface ----------
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="panel", daemon=True)
+        self._thread.start()
+
+    def open(self):
+        self.q.put(("open", None))
+
+    def stop(self):
+        self.q.put(("quit", None))
+        if self._thread:
+            self._thread.join(timeout=2.0)
+
+    def sync(self, cfg: dict):
+        self.q.put(("sync", dict(cfg)))
+
+    def set_adjust(self, on: bool):
+        self.q.put(("adjust", bool(on)))
+
+    # ---------- tk thread ----------
+    def _run(self):
+        try:
+            self.root = tk.Tk()
+        except Exception:  # noqa: BLE001
+            return
+        self.root.withdraw()
+        try:
+            self.root.title(self.title)
+        except Exception:  # noqa: BLE001
+            pass
+        self._build()
+        self._poll()
+        try:
+            self.root.mainloop()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _build(self):
+        r = self.root
+        self.win = tk.Toplevel(r)
+        self.win.title(self.title)
+        self.win.configure(bg=BG)
+        self.win.resizable(False, False)
+        self.win.protocol("WM_DELETE_WINDOW", self._hide)
+        try:
+            self.win.attributes("-topmost", True)
+        except Exception:  # noqa: BLE001
+            pass
+
+        W, H = 380, 480
+        sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        self.win.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(40, (sh - H) // 3)}")
+
+        pad = 20
+        wrap = tk.Frame(self.win, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=pad, pady=pad)
+
+        tk.Label(wrap, text="LANlisten", bg=BG, fg=FG,
+                 font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
+        tk.Label(wrap, text="实时监听系统声音 · 原文 + 中文翻译",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(2, 14))
+
+        # Language
+        row = tk.Frame(wrap, bg=BG)
+        row.pack(fill="x", pady=(0, 12))
+        tk.Label(row, text="识别语言", bg=BG, fg=FG, width=9, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.lang_var = tk.StringVar(value=LANGS[0][0])
+        self.cmb = ttk.Combobox(row, textvariable=self.lang_var, state="readonly",
+                                values=[n for n, _ in LANGS], width=18)
+        self.cmb.pack(side="left")
+        self.cmb.bind("<<ComboboxSelected>>", self._on_lang)
+
+        self.scale_font = self._slider(wrap, "字号", 0.6, 2.4, 0.05, self._on_font)
+        self.scale_opacity = self._slider(wrap, "背景", 0, 100, 1, self._on_opacity)
+        self.scale_width = self._slider(wrap, "宽度", 40, 100, 1, self._on_width)
+
+        self.orig_var = tk.BooleanVar(value=True)
+        cb = tk.Checkbutton(wrap, text="显示原文（双语对照）", variable=self.orig_var,
+                            command=self._on_orig, bg=BG, fg=FG, selectcolor=CARD,
+                            activebackground=BG, activeforeground=FG,
+                            font=("Microsoft YaHei UI", 9), anchor="w")
+        cb.pack(fill="x", pady=(6, 12))
+
+        # Adjust mode
+        self.btn_adjust = tk.Button(wrap, text="调整字幕框位置", command=self._toggle_adjust,
+                                    bg=CARD, fg=FG, activebackground="#2A2F38",
+                                    activeforeground=FG, relief="flat", bd=0,
+                                    font=("Microsoft YaHei UI", 9), cursor="hand2")
+        self.btn_adjust.pack(fill="x", ipady=7, pady=(0, 8))
+
+        tk.Label(wrap, text="调整模式下：拖动移动 · 滚轮缩放 · 右键锁定",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 14))
+
+        btns = tk.Frame(wrap, bg=BG)
+        btns.pack(fill="x", side="bottom")
+        tk.Button(btns, text="恢复默认", command=self._reset, bg=CARD, fg=FG,
+                  activebackground="#2A2F38", activeforeground=FG, relief="flat",
+                  bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
+            side="left", expand=True, fill="x", ipady=7, padx=(0, 6))
+        tk.Button(btns, text="关闭", command=self._hide, bg=ACC, fg="#FFFFFF",
+                  activebackground="#3B82F6", activeforeground="#FFFFFF", relief="flat",
+                  bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
+            side="left", expand=True, fill="x", ipady=7, padx=(6, 0))
+
+        self._built = True
+        self.win.withdraw()
+
+    def _slider(self, parent, label, lo, hi, step, cmd):
+        box = tk.Frame(parent, bg=BG)
+        box.pack(fill="x", pady=(0, 10))
+        head = tk.Frame(box, bg=BG)
+        head.pack(fill="x")
+        tk.Label(head, text=label, bg=BG, fg=FG, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        val = tk.Label(head, text="", bg=BG, fg=SUB, anchor="e",
+                       font=("Microsoft YaHei UI", 9))
+        val.pack(side="right")
+        s = tk.Scale(box, from_=lo, to=hi, resolution=step, orient="horizontal",
+                     showvalue=False, command=cmd, bg=BG, fg=FG, troughcolor=CARD,
+                     highlightthickness=0, bd=0, sliderrelief="flat",
+                     activebackground=ACC, length=320)
+        s.pack(fill="x")
+        s._val_label = val
+        return s
+
+    # ---------- Events ----------
+    def _guard(self):
+        return self._loading
+
+    def _emit(self, **patch):
+        if self._loading:
+            return
+        try:
+            self.on_change(patch)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_lang(self, _e=None):
+        name = self.lang_var.get()
+        code = dict(LANGS).get(name, "auto")
+        self._emit(lang=code)
+
+    def _on_font(self, v):
+        f = float(v)
+        self.scale_font._val_label.config(text=f"{f:.2f}×")
+        self._emit(font_scale=f)
+
+    def _on_opacity(self, v):
+        i = int(float(v))
+        self.scale_opacity._val_label.config(text=f"{i}%")
+        self._emit(bg_opacity=i / 100.0)
+
+    def _on_width(self, v):
+        i = int(float(v))
+        self.scale_width._val_label.config(text=f"{i}%")
+        self._emit(width_ratio=i / 100.0)
+
+    def _on_orig(self):
+        self._emit(show_original=bool(self.orig_var.get()))
+
+    def _toggle_adjust(self):
+        try:
+            self.on_adjust()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _reset(self):
+        self._loading = True
+        self._set_widgets({"font_scale": 1.0, "bg_opacity": 0.58,
+                           "width_ratio": 0.80, "show_original": True,
+                           "lang": "auto", "anchor_x": 0.5, "anchor_y": 0.915})
+        self._loading = False
+        self._emit(font_scale=1.0, bg_opacity=0.58, width_ratio=0.80,
+                   show_original=True, lang="auto", anchor_x=0.5, anchor_y=0.915)
+
+    def _hide(self):
+        try:
+            self.win.withdraw()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _show(self):
+        try:
+            self.win.deiconify()
+            self.win.lift()
+            self.win.focus_force()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---------- Sync ----------
+    def _set_widgets(self, cfg: dict):
+        if not self._built:
+            return
+        if "lang" in cfg:
+            code = cfg["lang"] or "auto"
+            name = {v: k for k, v in LANGS}.get(code, LANGS[0][0])
+            self.lang_var.set(name)
+        if "font_scale" in cfg:
+            self.scale_font.set(float(cfg["font_scale"]))
+            self.scale_font._val_label.config(text=f"{float(cfg['font_scale']):.2f}×")
+        if "bg_opacity" in cfg:
+            i = int(round(float(cfg["bg_opacity"]) * 100))
+            self.scale_opacity.set(i)
+            self.scale_opacity._val_label.config(text=f"{i}%")
+        if "width_ratio" in cfg:
+            i = int(round(float(cfg["width_ratio"]) * 100))
+            self.scale_width.set(i)
+            self.scale_width._val_label.config(text=f"{i}%")
+        if "show_original" in cfg:
+            self.orig_var.set(bool(cfg["show_original"]))
+
+    def _poll(self):
+        try:
+            while True:
+                kind, val = self.q.get_nowait()
+                if kind == "open":
+                    self._loading = True
+                    self._set_widgets(val or {})
+                    self._loading = False
+                    self._show()
+                elif kind == "sync":
+                    self._loading = True
+                    self._set_widgets(val or {})
+                    self._loading = False
+                elif kind == "adjust":
+                    self.btn_adjust.config(text="锁定字幕框" if val else "调整字幕框位置",
+                                           bg="#2D4A6B" if val else CARD)
+                elif kind == "quit":
+                    self._hide()
+                    self.root.quit()
+                    return
+        except queue.Empty:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.root.after(80, self._poll)
+        except Exception:  # noqa: BLE001
+            pass

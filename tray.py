@@ -1,0 +1,182 @@
+"""LANlisten system tray.
+
+Icon color is the state: green = listening, yellow = paused, red = error,
+gray = starting / stopped. The "Adjust subtitle box" and "Show original"
+menu entries are checkable items.
+"""
+from __future__ import annotations
+
+import threading
+
+# pystray 0.19.5 calls ChangeWindowMessageFilterEx on its message-only window.
+# This process is not elevated, so that call returns WinError 5 and kills the tray
+# thread; substitute a no-op here.
+try:
+    from pystray._util import win32 as _pystray_win32
+
+    def _noop_change_filter(*args, **kwargs):
+        return True
+
+    _pystray_win32.ChangeWindowMessageFilterEx = _noop_change_filter
+except Exception:  # noqa: BLE001
+    pass
+
+import pystray
+from PIL import Image, ImageDraw
+
+APP = "LANlisten"
+
+COLORS = {
+    "running": (52, 199, 89, 255),
+    "paused": (255, 179, 0, 255),
+    "error": (255, 59, 48, 255),
+    "boot": (142, 142, 147, 255),
+}
+
+STATE_TEXT = {
+    "running": "监听中",
+    "paused": "已暂停",
+    "error": "出错",
+    "boot": "启动中",
+}
+
+
+def make_icon(state: str, size: int = 64) -> Image.Image:
+    color = COLORS.get(state, COLORS["boot"])
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    pad = size // 12
+    d.rounded_rectangle([pad, pad, size - pad, size - pad],
+                        radius=size // 5, fill=color)
+    # Draw two "subtitle bars" in the middle
+    c = size // 2
+    w1 = size * 0.30
+    h = max(2, size // 12)
+    d.rounded_rectangle([c - w1, c - size * 0.13, c + w1, c - size * 0.13 + h],
+                        radius=h // 2, fill=(255, 255, 255, 240))
+    if state == "paused":
+        d.rounded_rectangle([c - size * 0.08, c, c + size * 0.08, c + h],
+                            radius=h // 2, fill=(255, 255, 255, 240))
+    elif state != "error":
+        d.rounded_rectangle([c - size * 0.18, c, c + size * 0.18, c + h],
+                            radius=h // 2, fill=(255, 255, 255, 240))
+    else:
+        d.line([c - size * 0.16, c + h, c + size * 0.16, c + h],
+               fill=(255, 255, 255, 240), width=h)
+    return img
+
+
+class Tray:
+    def __init__(self, on_toggle, on_clear, on_quit, on_adjust, on_orig,
+                 on_settings, on_open_log, on_open_dir, state="boot", on_hist=None,
+                 on_transcripts=None, on_live=None):
+        self.on_hist = on_hist or (lambda: None)
+        self.on_transcripts = on_transcripts or (lambda: None)
+        self.on_live = on_live or (lambda: None)
+        self.hist = True
+        self.on_toggle = on_toggle
+        self.on_clear = on_clear
+        self.on_quit = on_quit
+        self.on_adjust = on_adjust
+        self.on_orig = on_orig
+        self.on_settings = on_settings
+        self.on_open_log = on_open_log
+        self.on_open_dir = on_open_dir
+
+        self.state = state
+        self.paused = False
+        self.count = 0
+        self.adjust = False
+        self.show_orig = True
+        self._started = threading.Event()
+        self.icon = pystray.Icon(APP, make_icon(state), self._title(),
+                                 menu=self._build_menu())
+
+    def _title(self) -> str:
+        base = STATE_TEXT.get(self.state, "启动中")
+        if self.count and self.state == "running":
+            return f"{APP} · {base} · 已识别 {self.count} 句"
+        return f"{APP} · {base}"
+
+    # ---- Menu ----
+    def _build_menu(self):
+        return pystray.Menu(
+            pystray.MenuItem(lambda i: self._title(), None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(lambda i: "继续监听" if self.paused else "暂停监听",
+                             self._toggle, default=True),
+            pystray.MenuItem("清空字幕", lambda i, it: self.on_clear()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("调整字幕框", lambda i, it: self.on_adjust(),
+                             checked=lambda i: self.adjust),
+            pystray.MenuItem("显示原文", lambda i, it: self.on_orig(),
+                             checked=lambda i: self.show_orig),
+            pystray.MenuItem("保留历史字幕", lambda i, it: self.on_hist(),
+                             checked=lambda i: self.hist),
+            pystray.MenuItem("设置…", lambda i, it: self.on_settings()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("打开日志", lambda i, it: self.on_open_log()),
+            pystray.MenuItem("打开配置文件夹", lambda i, it: self.on_open_dir()),
+            pystray.MenuItem("打开字幕文件夹", lambda i, it: self.on_transcripts()),
+            pystray.MenuItem("实时全文（Markdown）", lambda i, it: self.on_live()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(f"退出 {APP}", lambda i, it: self.on_quit()),
+        )
+
+    def _toggle(self, icon=None, item=None):
+        self.paused = not self.paused
+        self.set_state("paused" if self.paused else "running")
+        self.on_toggle(self.paused)
+
+    # ---- External calls ----
+    def set_state(self, state: str):
+        if state not in COLORS:
+            state = "boot"
+        self.state = state
+        try:
+            self.icon.icon = make_icon(state)
+            self.icon.title = self._title()
+            self.icon.update_menu()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def set_count(self, n: int):
+        self.count = n
+        try:
+            self.icon.title = self._title()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def set_adjust(self, on: bool):
+        self.adjust = bool(on)
+        try:
+            self.icon.update_menu()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def set_show_orig(self, on: bool):
+        self.show_orig = bool(on)
+
+    def set_hist(self, on: bool):
+        self.hist = bool(on)
+        try:
+            self.icon.update_menu()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def notify(self, msg: str, title: str = APP):
+        try:
+            self.icon.notify(msg, title)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def start(self, timeout: float = 6.0):
+        self.icon.run_detached()
+        self._started.wait(timeout)
+
+    def stop(self):
+        self._running = False
+        try:
+            self.icon.stop()
+        except Exception:  # noqa: BLE001
+            pass

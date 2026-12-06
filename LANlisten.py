@@ -1,0 +1,1000 @@
+"""LANlisten — listens to system audio in real time and overlays the original text plus its Chinese translation on screen.
+
+Run from source:
+    LANlisten.cmd
+    LANlisten.cmd --lang ja
+    LANlisten.cmd --list
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import queue
+import re
+import sys
+import threading
+import time
+
+import numpy as np
+
+import cuda_dlls  # noqa: F401  must be imported first: registers the CUDA runtime DLL directory
+
+
+def _safe_stdio():
+    """The console code page may be GBK; printing Korean/Japanese can raise UnicodeEncodeError.
+
+    Only errors is overridden here, not encoding, so the output does not get garbled even worse.
+    """
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_safe_stdio()
+
+
+import config as C
+from asr_router import AsrRouter
+from capture import LoopbackCapture, list_loopback_devices
+from mt import Ctx, LocalTranslator, clean_out, is_junk, load_token, make_translator
+from overlay import SubtitleOverlay
+from liveview import LiveView
+from vadseg import SileroSegmenter
+
+DBG = bool(os.environ.get("LANLISTEN_DEBUG"))
+MIN_PARTIAL_CHARS = 5
+SILENCE_MS = 320
+APP = "LANlisten"
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[\s\W_]+", "", s or "")
+
+
+def _lcp(a: str, b: str) -> str:
+    """Longest common prefix."""
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return a[:i]
+
+
+def _fmt_ts(t: float, vtt: bool = False) -> str:
+    """Seconds → SRT (comma) / VTT (dot) timestamp."""
+    if t < 0:
+        t = 0.0
+    total = int(round(t * 1000))
+    h, total = divmod(total, 3600000)
+    m, total = divmod(total, 60000)
+    s, ms = divmod(total, 1000)
+    sep = "." if vtt else ","
+    return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
+
+
+def _cue_state(path) -> tuple[int, float]:
+    """Read an existing SRT and return (last cue index, last cue end time)."""
+    n, last = 0, 0.0
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s.isdigit():
+                n = max(n, int(s))
+            elif " --> " in s:
+                e = s.split(" --> ")[-1].strip().replace(",", ".")
+                try:
+                    hh, mm, ss = e.split(":")
+                    last = int(hh) * 3600 + int(mm) * 60 + float(ss)
+                except Exception:  # noqa: BLE001
+                    pass
+    except FileNotFoundError:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+    return n, last
+
+
+class Pipeline:
+    """System audio → segmentation → Whisper → translation → subtitle overlay."""
+
+    def __init__(self, cfg: dict, overlay: SubtitleOverlay, on_state=None, on_seg=None):
+        self.cfg = cfg
+        self.overlay = overlay
+        self.on_state = on_state
+        self.on_seg = on_seg
+
+        self.silence_ms = int(self.cfg.get("silence_ms") or SILENCE_MS)
+        self.seg = SileroSegmenter(silence_ms=self.silence_ms)
+        self.asr: Asr | None = None
+        self.translator: Translator | None = None
+        self.ctx = Ctx()
+        try:
+            self.token = load_token(self.cfg)
+        except Exception as e:  # noqa: BLE001
+            self.token = ""
+            print(f"[mt] cloud token unavailable (local backend is unaffected): {e}", flush=True)
+
+        self.asr_q: queue.Queue = queue.Queue(maxsize=3)
+        self.last_partial_src = ""
+        self.last_final_src = ""
+        # Stable prefix: source text confirmed final / previous frame's partial hypothesis
+        self._utt_committed = ""
+        self._utt_last_hyp = ""
+        self._pending: tuple | None = None
+        self._cur_item: tuple | None = None
+        self._cur_task = None
+        self._last_mt: tuple[str, str] | None = None
+        # Completed translation of the previous sentence: keep showing it during partials so the box height doesn't jump
+        self._last_out = ""; self._last_src = ""
+        self._reused = 0
+        self.stats = {"seg": 0, "asr": [], "e2e": [], "mt": []}
+        self.dropped = 0
+        self._stop = threading.Event()
+        self._last_show = time.perf_counter()
+        self._cleared = False
+        # Accumulated state of the subtitle files (SRT/VTT)
+        self._t0 = time.perf_counter()
+        self._cue_i = 0
+        self._prev_end = 0.0
+        self._cue_init = False
+        self.session_dir = None
+        self.live: LiveView | None = None
+        self.exit_after_file = False
+        self.cap: LoopbackCapture | None = None
+        self._feeder = None
+        self.paused = False
+        self._dbg_frames = os.environ.get("LANLISTEN_DEBUG_FRAMES") or None
+        self._dbg_n = 0
+
+    # ---------------- Startup ----------------
+    def boot(self, file_path: str | None = None, speed: float = 1.0):
+        threading.Thread(target=self._boot, args=(file_path, speed),
+                         name="boot", daemon=True).start()
+
+    def _boot(self, file_path, speed):
+        try:
+            self.overlay.start()
+            self.overlay.set_subtitle("", "LANlisten · 正在加载语音模型…", provisional=True)
+
+            lang = self.cfg.get("lang") or None
+            if lang == "auto":
+                lang = None
+            dev = self.cfg.get("device") or "cuda"
+            self.asr = AsrRouter(self.cfg, lang=lang, device=dev)
+            print(f"[boot] 加载识别引擎（{self.asr.pick()}）...", flush=True)
+            self.asr.warmup()
+            print(f"[boot] 识别引擎就绪 {self.asr.engine}", flush=True)
+
+            _backend = str(self.cfg.get("mt_backend") or "local").lower()
+            _tip = "LANlisten · 正在唤醒本地模型…" if _backend == "local" else "LANlisten · 正在连接翻译服务…"
+            self.overlay.set_subtitle("", _tip, provisional=True)
+            self.mt_loop = asyncio.new_event_loop()
+            self.mt_ready = threading.Event()
+            threading.Thread(target=self._mt_worker, daemon=True).start()
+            self.mt_ready.wait(20)
+
+            threading.Thread(target=self._asr_worker, daemon=True).start()
+            threading.Thread(target=self._idle_watch, daemon=True).start()
+
+            if file_path:
+                self._start_file(file_path, speed)
+            else:
+                self.cap = self._make_capture()
+                self.cap.start()
+                if self.cap.started.wait(6.0):
+                    print(f"[boot] 采集设备 = {self.cap.device_name}", flush=True)
+                else:
+                    raise RuntimeError(f"无法打开系统声音采集设备：{getattr(self.cap, 'err', '未知原因')}")
+
+            self.overlay.clear()
+            self._state("running")
+        except Exception as e:  # noqa: BLE001
+            import traceback
+
+            traceback.print_exc()
+            self._state("error", str(e))
+            self.overlay.set_subtitle("", f"启动失败：{e}", provisional=True)
+
+    def _state(self, state, msg=None):
+        if self.on_state:
+            try:
+                self.on_state(state, msg)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _make_capture(self):
+        """System-audio loopback, or a single process only (capture_mode=process)."""
+        mode = str(self.cfg.get("capture_mode") or "system").lower()
+        target = self.cfg.get("target_process") or ""
+        if mode == "process" and target:
+            import pcapture
+
+            pid = int(target) if str(target).isdigit() else pcapture.find_pid(str(target))
+            if not pid:
+                print(f"[boot] 找不到进程 {target!r}，退回系统声音", flush=True)
+            else:
+                print(f"[boot] 进程级捕获 pid={pid} ({target})", flush=True)
+                cap = pcapture.ProcessLoopbackCapture(
+                    pid, on_frame=self._on_frame,
+                    verbose=bool(os.environ.get("LANLISTEN_DEBUG_FRAMES")),
+                    tree=bool(self.cfg.get("target_tree", True)),
+                )
+                cap.device_name = f"进程 {target} (pid={pid})"
+                return cap
+        return LoopbackCapture(device_name=self.cfg.get("device"),
+                               on_frame=self._on_frame, verbose=False)
+
+    def _start_file(self, path: str, speed: float = 1.0):
+        import soundfile as sf
+
+        audio, sr = sf.read(path, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if sr != 16000:
+            k = int(round(sr / 16000))
+            n = (audio.size // k) * k
+            audio = audio[:n].reshape(-1, k).mean(axis=1)
+        print(f"[file] {path}  {audio.size/16000:.1f}s", flush=True)
+        self._feeder = threading.Thread(target=self._feed_file,
+                                        args=(audio, 0.020 / max(speed, 1e-6)), daemon=True)
+        self._feeder.start()
+
+    def _feed_file(self, audio, delay):
+        for i in range(0, audio.size - 320, 320):
+            if self._stop.is_set():
+                return
+            self._on_frame(np.ascontiguousarray(audio[i: i + 320]))
+            time.sleep(delay)
+        self._emit_tail()
+        if self.exit_after_file:
+            # Wait for the last sentence to finish translating and hit disk before exiting
+            time.sleep(float(self.cfg.get("exit_after_file_wait", 3.0) or 3.0))
+            self._stop.set()
+
+    def _emit_tail(self):
+        tail = self.seg.flush()
+        if tail is not None and len(tail) > 0:
+            self._submit("final", tail)
+
+    # ---------------- Audio thread ----------------
+    def _on_frame(self, frame):
+        if self.paused or self._stop.is_set():
+            return
+        if self._dbg_frames is not None:
+            self._dbg_n += 1
+            if self._dbg_n % 100 == 0:
+                import numpy as _np
+
+                print(f"[dbg] frames={self._dbg_n} "
+                      f"peak={float(_np.abs(frame).max()):.4f}", flush=True)
+        for kind, audio in self.seg.feed(frame):
+            self._submit(kind, audio)
+
+    # ---------------- Control ----------------
+    def set_paused(self, paused: bool):
+        self.paused = paused
+        if paused:
+            self.seg.reset()
+            self.overlay.clear()
+            print("[ui] 已暂停", flush=True)
+        else:
+            self.last_partial_src = ""
+            self.last_final_src = ""
+            self._utt_committed = ""
+            self._utt_last_hyp = ""
+            self._last_out = ""; self._last_src = ""
+            print("[ui] 继续监听", flush=True)
+
+    def clear_subtitle(self):
+        self.overlay.clear()
+        self.last_partial_src = ""
+        self.last_final_src = ""
+        self._utt_committed = ""
+        self._utt_last_hyp = ""
+        self._last_out = ""; self._last_src = ""
+
+    def apply_settings(self, patch: dict):
+        if "lang" in patch:
+            new = patch["lang"]
+            self.cfg["lang"] = new
+            v = None if new in (None, "auto") else new
+            if self.asr is not None and v != self.asr.lang:
+                self.asr.set_lang(v)
+                self.last_partial_src = ""
+                self.last_final_src = ""
+                self._utt_committed = ""
+                self._utt_last_hyp = ""
+                self._last_out = ""; self._last_src = ""
+                print(f"[ui] 识别语言 → {new}", flush=True)
+        for k in ("font_scale", "bg_opacity", "width_ratio", "show_original",
+                  "anchor_x", "anchor_y", "idle_clear_s"):
+            if k in patch and patch[k] is not None:
+                self.cfg[k] = patch[k]
+        self.overlay.apply_cfg()
+
+    def _submit(self, kind, audio):
+        try:
+            self.asr_q.put_nowait((kind, audio, time.perf_counter()))
+        except queue.Full:
+            try:
+                self.asr_q.get_nowait()
+                self.dropped += 1
+            except queue.Empty:
+                pass
+            try:
+                self.asr_q.put_nowait((kind, audio, time.perf_counter()))
+            except queue.Full:
+                pass
+
+    # ---------------- ASR ----------------
+    def _asr_worker(self):
+        while not self._stop.is_set():
+            try:
+                kind, audio, t_recv = self.asr_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                self._handle(kind, audio, t_recv)
+            except Exception as e:  # noqa: BLE001
+                print(f"[asr] 异常: {e}", flush=True)
+
+    def _handle(self, kind, audio, t_recv):
+        if self.asr is None:
+            return
+        res = self.asr.transcribe(audio, partial=(kind == "partial"))
+        if not res:
+            return
+        text = clean_out(res.get("text") or "")
+        if not text or is_junk(text):
+            return
+
+        if kind == "partial":
+            if text == self.last_partial_src or text == self.last_final_src:
+                return
+            if len(_norm(text)) < MIN_PARTIAL_CHARS:
+                return
+            # Stable prefix: only the common prefix with the previous frame's hypothesis counts as confirmed.
+            # The confirmed part only ever grows and is never rewritten; everything else may change each frame.
+            lcp = _lcp(self._utt_last_hyp, text)
+            if len(lcp) > len(self._utt_committed):
+                self._utt_committed = lcp
+            if not text.startswith(self._utt_committed):
+                self._utt_committed = _lcp(self._utt_committed, text)
+            self._utt_last_hyp = text
+            self.last_partial_src = text
+            # With history subtitles on, the previous translation is already dimmed above, so don't reserve a placeholder here
+            placeholder = "" if int(self.cfg.get("history_count") or 0) > 0 else self._last_out
+            self.overlay.set_subtitle(text, placeholder, provisional=True,
+                                      committed_len=len(self._utt_committed))
+            # Don't translate mid-sentence: saves tokens, keeps the translation stable, no latency cost
+            if not self.cfg.get("translate_partial", False):
+                return
+        else:
+            if text == self.last_final_src:
+                return
+            self.last_final_src = text
+            self.last_partial_src = ""
+            self._utt_committed = ""
+            self._utt_last_hyp = ""
+            self.stats["seg"] += 1
+            self.stats["asr"].append(res["ms"])
+
+        lang = res.get("lang") or self.cfg.get("lang") or "en"
+        dur = (len(audio) / 16000.0) if kind == "final" else 0.0
+        self.mt_loop.call_soon_threadsafe(
+            self._mt_enqueue, (kind, text, lang, t_recv, res["ms"], dur)
+        )
+
+    # ---------------- Translation scheduling ----------------
+    def _mt_enqueue(self, item):
+        kind, text, lang, t_recv, asr_ms, dur = item
+        norm = _norm(text)
+
+        if kind == "final" and self._last_mt is not None and self._last_mt[0] == norm:
+            self._pending = None
+            self._reused += 1
+            self._emit_final(text, self._last_mt[1], lang, t_recv, asr_ms, mt_ms=0.0, dur=dur)
+            return
+
+        cur = self._pending
+        if cur is not None and cur[0] == "final" and kind == "partial":
+            return
+        if kind == "final":
+            self.overlay.set_subtitle(text, "", provisional=True)
+        self._pending = item
+
+        if (
+            kind == "final"
+            and self._cur_task is not None
+            and not self._cur_task.done()
+            and self._cur_item is not None
+            and self._cur_item[0] == "partial"
+        ):
+            self._cur_task.cancel()
+
+    async def _mt_consumer(self):
+        while True:
+            item = self._pending
+            if item is None:
+                await asyncio.sleep(0.02)
+                continue
+            self._pending = None
+            self._cur_item = item
+            self._cur_task = asyncio.ensure_future(self._do_translate(*item))
+            try:
+                await self._cur_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:  # noqa: BLE001
+                print(f"[mt] 翻译异常: {e}", flush=True)
+            finally:
+                self._cur_task = None
+                self._cur_item = None
+
+    async def _do_translate(self, kind, text, lang, t_recv, asr_ms, dur=0.0):
+        if self.translator is None:
+            return
+        if DBG:
+            print(f"[dbg] MT <<{text}>> lang={lang} asr={asr_ms:.0f}ms", flush=True)
+        t0 = time.perf_counter()
+        out = await self.translator.translate(text, lang, self.ctx)
+        mt_ms = (time.perf_counter() - t0) * 1000
+        if not out:
+            return
+        self._last_mt = (_norm(text), out)
+        if DBG:
+            print(f"[dbg] MT => {out!r} ({mt_ms:.0f}ms)", flush=True)
+
+        if kind == "final":
+            self._emit_final(text, out, lang, t_recv, asr_ms, mt_ms, dur)
+        else:
+            self.overlay.set_subtitle(text, out, provisional=True)
+
+    def _emit_final(self, text, out, lang, t_recv, asr_ms, mt_ms, dur=0.0):
+        self.ctx.push(text, out)
+        # What goes into history is the previous sentence; the current one stays highlighted so it doesn't show twice
+        if self._last_out:
+            self.overlay.push_history(self._last_src, self._last_out)
+        self._last_src = text
+        self._last_out = out
+        e2e = (time.perf_counter() - t_recv) * 1000 + self.silence_ms
+        self.stats["e2e"].append(e2e)
+        self.stats["mt"].append(mt_ms)
+        print(f"[{self.stats['seg']:03d}] ({lang}) {text}   =>   {out}"
+              f"   [总 {e2e/1000:.2f}s = 切句 0.3 + ASR {asr_ms/1000:.2f} + 译 {mt_ms/1000:.2f}]",
+              flush=True)
+        self.overlay.set_subtitle(text, out, provisional=False)
+        self._save_transcript(lang, text, out)
+        self._save_cues(lang, text, out, t_recv, dur)
+        self._last_show = time.perf_counter()
+        if self.on_seg:
+            try:
+                self.on_seg(self.stats["seg"])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _session_dir(self):
+        """Subtitle directory for this run: transcripts/2026-12-06_143012/"""
+        if self.session_dir is None:
+            d = C.data_dir() / "transcripts" / time.strftime("%Y-%m-%d_%H%M%S")
+            d.mkdir(parents=True, exist_ok=True)
+            self.session_dir = d
+            self.live = LiveView(d)
+        return self.session_dir
+
+    def _save_transcript(self, lang: str, src: str, dst: str):
+        """Append the pair to transcript.txt and refresh the Markdown / HTML views."""
+        if not self.cfg.get("save_transcript", True):
+            return
+        t = time.time()
+        try:
+            p = self._session_dir() / "transcript.txt"
+            with open(p, "a", encoding="utf-8", buffering=1) as f:
+                f.write(f"[{time.strftime('%H:%M:%S')}] ({lang}) {src}\n")
+                if dst:
+                    f.write(f"                        {dst}\n")
+            if self.live is not None:
+                self.live.add(lang, src, dst, t)
+                self.live.write()
+        except Exception as e:  # noqa: BLE001
+            print(f"[transcript] 写入失败: {e}", flush=True)
+
+    def _save_cues(self, lang: str, src: str, dst: str, t_recv: float, dur: float = 0.0):
+        """Write each sentence as SRT + VTT (one set per run, timed from this launch)."""
+        if not self.cfg.get("save_subtitle_file", True):
+            return
+        try:
+            d = self._session_dir()
+            sp, vp = d / "subtitle.srt", d / "subtitle.vtt"
+            if not self._cue_init:
+                self._cue_init = True
+
+            end = max(self._prev_end + 0.2, t_recv - self._t0)
+            start = max(self._prev_end, end - max(0.6, dur))
+            if end - start > 12.0:
+                start = end - 12.0
+            self._cue_i += 1
+            self._prev_end = end
+
+            body = (dst or "").strip()
+            if not body:
+                body = src
+            else:
+                body = f"{body}\n{src}"
+
+            with open(sp, "a", encoding="utf-8", buffering=1) as f:
+                f.write(f"{self._cue_i}\n{_fmt_ts(start)} --> {_fmt_ts(end)}\n{body}\n\n")
+            if not vp.exists():
+                vp.write_text("WEBVTT\n\n", encoding="utf-8")
+            with open(vp, "a", encoding="utf-8", buffering=1) as f:
+                f.write(f"{self._cue_i}\n{_fmt_ts(start, True)} --> {_fmt_ts(end, True)}\n{body}\n\n")
+        except Exception as e:  # noqa: BLE001
+            print(f"[subtitle] 写入失败: {e}", flush=True)
+
+    def finalize_transcript(self) -> tuple:
+        """Return (directory, cue count). Returns (None, 0) if nothing was written."""
+        return (self.session_dir, self._cue_i) if self.session_dir else (None, 0)
+
+    # ---------------- Idle clearing ----------------
+    def _idle_watch(self):
+        self._last_show = time.perf_counter()
+        while not self._stop.is_set():
+            time.sleep(0.5)
+            idle_s = float(self.cfg.get("idle_clear_s", 7.0) or 7.0)
+            if time.perf_counter() - self._last_show > idle_s and not self._cleared:
+                self.overlay.clear()
+                self._cleared = True
+                self._last_show = time.perf_counter()
+            elif time.perf_counter() - self._last_show <= idle_s:
+                self._cleared = False
+
+    def _mt_worker(self):
+        asyncio.set_event_loop(self.mt_loop)
+        try:
+            self.ctx = Ctx()
+
+            async def runner():
+                self.translator = make_translator(self.cfg, self.token)
+                await self.translator.__aenter__()
+                asyncio.ensure_future(self._mt_consumer())
+                self.mt_ready.set()
+                if hasattr(self.translator, "warm"):
+                    asyncio.ensure_future(self._warm_local())
+                while not self._stop.is_set():
+                    await asyncio.sleep(0.2)
+                await self.translator.__aexit__()
+
+            self.mt_loop.run_until_complete(runner())
+        except Exception as e:  # noqa: BLE001
+            print(f"[mt] 翻译线程退出: {e}", flush=True)
+            self.mt_ready.set()
+
+    async def _warm_local(self):
+        """Warm the local model + system prompt into VRAM in the background so the first sentence doesn't wait an extra 5 s."""
+        t0 = time.perf_counter()
+        try:
+            ok, msg = await self.translator.warm()
+        except Exception as e:  # noqa: BLE001
+            ok, msg = False, f"{type(e).__name__}: {e}"
+        dt = time.perf_counter() - t0
+        if ok:
+            print(f"[mt] 本地模型就绪 {dt:.1f}s（{msg}）", flush=True)
+        else:
+            print(f"[mt] 本地模型唤醒失败 {msg}", flush=True)
+            try:
+                if self.stats["seg"] == 0:
+                    self.overlay.set_subtitle("", "LANlisten · 本地模型未就绪，将改用云端", provisional=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---------------- Teardown ----------------
+    def stop(self):
+        self._stop.set()
+        try:
+            if self.cap is not None:
+                self.cap.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self._feeder is not None:
+                self._feeder.join(timeout=0.3)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.overlay.clear()
+        except Exception:  # noqa: BLE001
+            pass
+        a, e, m = self.stats["asr"], self.stats["e2e"], self.stats["mt"]
+        print(f"\n[app] 结束  句数={self.stats['seg']}  复用={self._reused}  丢弃={self.dropped}"
+              f"  ASR均值={np.mean(a) if a else 0:.0f}ms"
+              f"  翻译均值={np.mean(m) if m else 0:.0f}ms"
+              f"  端到端均值={np.mean(e) if e else 0:.0f}ms", flush=True)
+
+
+# ---------------- Process-level helpers ----------------
+_INSTANCE_HANDLE = None
+
+
+def _single_instance() -> bool:
+    global _INSTANCE_HANDLE
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.CreateMutexW(None, True, C.MUTEX_NAME)
+        if not h:
+            return True
+        if ctypes.get_last_error() == 183:
+            k32.CloseHandle(h)
+            return False
+        _INSTANCE_HANDLE = h
+        return True
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _mb(msg: str, title: str = APP) -> None:
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, msg, title, 0x10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class _Null:
+    """Stand-in used when there is no console and no log file, so print() never blows up."""
+
+    def write(self, s):  # noqa: D401
+        return len(s) if s else 0
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+    def close(self):
+        pass
+
+
+def _redirect_log():
+    # With a real console (launched from the command line), don't write to a file
+    if sys.stdout is not None and sys.stderr is not None:
+        return None
+    try:
+        p = C.log_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        f = open(p, "a", encoding="utf-8", buffering=1)
+    except Exception:  # noqa: BLE001
+        f = _Null()
+    sys.stdout = sys.stderr = f
+    try:
+        print(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} 启动 =====", flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return f
+
+
+class App:
+    def __init__(self, cfg: dict, args):
+        self.cfg = cfg
+        self.args = args
+        self.quit_evt = threading.Event()
+        self.overlay: SubtitleOverlay | None = None
+        self.pipeline: Pipeline | None = None
+        self.tray = None
+        self.panel = None
+        self._save_timer = None
+        self._save_lock = threading.Lock()
+
+    # ---- Persistence ----
+    def save_now(self):
+        C.save(self.cfg)
+
+    def save_soon(self, delay: float = 0.6):
+        with self._save_lock:
+            if self._save_timer is not None:
+                try:
+                    self._save_timer.cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+            t = threading.Timer(delay, self.save_now)
+            t.daemon = True
+            t.start()
+            self._save_timer = t
+
+    # ---- UI callbacks ----
+    def on_adjust_change(self, on: bool):
+        if self.tray:
+            self.tray.set_adjust(on)
+        if self.panel:
+            self.panel.set_adjust(on)
+
+    def toggle_adjust(self):
+        if not self.overlay:
+            return
+        self.overlay.toggle_adjust_mode()
+
+    def toggle_orig(self):
+        v = not bool(self.cfg.get("show_original", True))
+        self.cfg["show_original"] = v
+        if self.pipeline:
+            self.pipeline.apply_settings({"show_original": v})
+        elif self.overlay:
+            self.overlay.apply_cfg()
+        if self.tray:
+            self.tray.set_show_orig(v)
+        if self.panel:
+            self.panel.sync(self.cfg)
+        self.save_soon()
+
+    def toggle_hist(self):
+        """History subtitles: when on, use the configured line count (default 3); 0 when off."""
+        want = 0 if int(self.cfg.get("history_count") or 0) > 0 else int(
+            self.cfg.get("history_saved") or 3)
+        self.cfg["history_saved"] = want if want > 0 else int(self.cfg.get("history_saved") or 3)
+        self.cfg["history_count"] = want
+        if self.pipeline:
+            self.pipeline.apply_settings({"history_count": want})
+        elif self.overlay:
+            self.overlay.apply_cfg({"history_count": want})
+        if self.tray:
+            self.tray.set_hist(bool(want))
+        if self.panel:
+            self.panel.sync(self.cfg)
+        self.save_soon()
+
+    def on_settings(self, patch: dict):
+        if self.pipeline:
+            self.pipeline.apply_settings(patch)
+        elif self.overlay:
+            self.overlay.cfg.update(patch)
+            self.overlay.apply_cfg()
+        if "show_original" in patch and self.tray:
+            self.tray.set_show_orig(bool(patch["show_original"]))
+        self.save_soon()
+
+    def on_state(self, state: str, msg=None):
+        if self.tray:
+            self.tray.set_state(state)
+            if state == "error" and msg:
+                self.tray.notify(f"启动失败：{msg}")
+            elif state == "running":
+                self.tray.notify("正在监听系统声音，字幕会出现在屏幕上")
+
+    def on_seg(self, n: int):
+        if self.tray:
+            self.tray.set_count(n)
+
+    # ---- Construction ----
+    def build_ui(self):
+        from tray import Tray
+
+        self.tray = Tray(
+            on_toggle=lambda paused: self.pipeline and self.pipeline.set_paused(paused),
+            on_clear=lambda: self.pipeline and self.pipeline.clear_subtitle(),
+            on_quit=lambda: self.quit_evt.set(),
+            on_adjust=self.toggle_adjust,
+            on_orig=self.toggle_orig,
+            on_hist=self.toggle_hist,
+            on_settings=lambda: self.panel and self.panel.open(),
+            on_open_log=self.open_log,
+            on_open_dir=self.open_data_dir,
+            on_transcripts=self.open_transcripts,
+            on_live=self.open_live_text,
+            state="boot",
+        )
+        self.tray.show_orig = bool(self.cfg.get("show_original", True))
+        self.tray.start()
+
+        try:
+            from panel import Panel
+
+            self.panel = Panel(on_change=self.on_settings, on_adjust=self.toggle_adjust)
+            self.panel.start()
+            self.panel.sync(self.cfg)
+        except Exception as e:  # noqa: BLE001
+            print(f"[ui] 设置面板不可用: {e}", flush=True)
+            self.panel = None
+
+    def open_log(self):
+        try:
+            p = C.log_path()
+            if not p.exists():
+                p.touch()
+            os.startfile(str(p))  # noqa: S606
+        except Exception as e:  # noqa: BLE001
+            print(f"[ui] 打开日志失败: {e}", flush=True)
+
+    def open_data_dir(self):
+        try:
+            os.startfile(str(C.data_dir()))  # noqa: S606
+        except Exception as e:  # noqa: BLE001
+            print(f"[ui] 打开目录失败: {e}", flush=True)
+
+    def open_transcripts(self):
+        """Open this run's transcript folder, creating it even before the first sentence."""
+        try:
+            d = self.pipeline._session_dir() if self.pipeline else C.data_dir() / "transcripts"
+            d.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(d))  # noqa: S606
+        except Exception as e:  # noqa: BLE001
+            print(f"[ui] 打开字幕文件夹失败: {e}", flush=True)
+
+    def open_live_text(self):
+        """Open the auto-refreshing full-text view; a browser needs HTML, not raw Markdown."""
+        try:
+            d = self.pipeline._session_dir() if self.pipeline else C.data_dir() / "transcripts"
+            view = self.pipeline.live if self.pipeline else None
+            if view is None:
+                view = LiveView(d)
+            p = view.ensure()
+            os.startfile(str(p))  # noqa: S606
+        except Exception as e:  # noqa: BLE001
+            print(f"[ui] 打开实时全文失败: {e}", flush=True)
+
+    # ---- Run ----
+    def run(self) -> int:
+        self.overlay = SubtitleOverlay(self.cfg, save_cb=self.save_soon,
+                                       on_adjust_change=self.on_adjust_change)
+        self.overlay.start()
+        print(f"[app] 字幕层就绪 {self.overlay.hwnd}", flush=True)
+
+        self.build_ui()
+
+        self.pipeline = Pipeline(self.cfg, self.overlay,
+                                 on_state=self.on_state, on_seg=self.on_seg)
+        self.pipeline.boot(file_path=self.args.file, speed=self.args.speed)
+        self.pipeline.exit_after_file = bool(self.args.file)
+
+        t0 = time.time()
+        while not self.quit_evt.wait(0.2):
+            if self.args.seconds and time.time() - t0 > self.args.seconds:
+                break
+            if self.pipeline._stop.is_set():
+                break
+
+        print("[app] 正在退出…", flush=True)
+        self.shutdown()
+        return 0
+
+    def _ask_keep_transcript(self):
+        """Ask on exit whether to keep or delete this run's transcripts."""
+        if not self.cfg.get("ask_keep_transcript", True):
+            return
+        if getattr(self.args, "file", None):
+            return
+        try:
+            d, n = self.pipeline.finalize_transcript() if self.pipeline else (None, 0)
+        except Exception:  # noqa: BLE001
+            return
+        if not d or n <= 0:
+            return
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+
+            r = tk.Tk()
+            r.withdraw()
+            r.attributes("-topmost", True)
+            keep = messagebox.askyesno(
+                "LANlisten",
+                f"本次共 {n} 句字幕：\n{d}\n\n要保留吗？\n（选「否」会删除这些文件）",
+                parent=r,
+            )
+            r.destroy()
+        except Exception as e:  # noqa: BLE001
+            print(f"[transcript] 询问失败（默认保留）: {e}", flush=True)
+            return
+        if not keep:
+            try:
+                import shutil
+
+                shutil.rmtree(d, ignore_errors=True)
+                print(f"[transcript] 已删除 {d}", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"[transcript] 删除失败: {e}", flush=True)
+
+    def shutdown(self):
+        try:
+            if self.tray:
+                self.tray.set_state("boot")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.pipeline:
+                self.pipeline.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.overlay:
+                self.overlay.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.panel:
+                self.panel.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.tray:
+                self.tray.stop()
+        except Exception as e:  # noqa: BLE001
+            print(f"[app] tray: {e}", flush=True)
+        self._ask_keep_transcript()
+        self.save_now()
+        print("[app] 已退出", flush=True)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog=APP, add_help=True)
+    ap.add_argument("--lang", default=None, choices=["ja", "en", "ko", "zh", "auto"])
+    ap.add_argument("--no-orig", action="store_true", help="只显示中文")
+    ap.add_argument("--list", action="store_true", help="列出可采集的回环设备")
+    ap.add_argument("--device", default=None)
+    ap.add_argument("--process", default=None, help="只抓这个进程的声音（exe 名或 pid）")
+    ap.add_argument("--model", action="append", default=None)
+    ap.add_argument("--file", default=None, help="用音频文件代替系统声音（调试）")
+    ap.add_argument("--speed", type=float, default=1.0)
+    ap.add_argument("--seconds", type=float, default=0)
+    ap.add_argument("--reset", action="store_true", help="重置配置后启动")
+    args = ap.parse_args(argv)
+
+    if args.list:
+        for d in list_loopback_devices():
+            print(" ", d)
+        return 0
+
+    _redirect_log()
+    print(f"[app] {APP} 启动  argv={sys.argv}", flush=True)
+
+    if not _single_instance():
+        print(f"[app] 已有 {APP} 在运行，本次退出", flush=True)
+        _mb(f"{APP} 已经在运行了。\n\n请看系统托盘里的图标。")
+        return 0
+
+    cfg = C.load()
+    if args.reset:
+        cfg = dict(C.DEFAULTS)
+        C.save(cfg)
+    if args.lang is not None:
+        cfg["lang"] = args.lang
+    if args.no_orig:
+        cfg["show_original"] = False
+    if args.device:
+        cfg["device"] = args.device
+    if args.process:
+        cfg["capture_mode"] = "process"
+        cfg["target_process"] = args.process
+    if args.model:
+        cfg["models"] = args.model
+
+    app = App(cfg, args)
+    try:
+        return app.run()
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        traceback.print_exc()
+        _mb(f"{APP} 异常退出：\n\n{e}\n\n日志：{C.log_path()}")
+        try:
+            app.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
+    finally:
+        # Safety net: make sure no thread/window keeps the process alive
+        time.sleep(0.2)
+        os._exit(0)
+
+
+if __name__ == "__main__":
+    main()

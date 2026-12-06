@@ -1,0 +1,167 @@
+# LANlisten
+
+English | [简体中文](README.zh-CN.md)
+
+Real-time subtitles for **anything that makes sound on your PC**.
+
+LANlisten listens to what your machine is already playing — a browser tab, a video player,
+a game, a local media file — transcribes the speech on the spot, translates it into Chinese,
+and draws it in a floating subtitle bar that sits on top of whatever you are watching.
+
+No player plugin. No hooking into the app. If it comes out of your speakers, it gets subtitles.
+
+```
+speaker output ──WASAPI loopback──> Silero VAD ──> per-language ASR (sherpa / whisper)
+   or one process                                                      │
+                                        original + translation on screen <── local Ollama
+```
+
+## What it does
+
+- **Low latency** — measured end-to-end **0.44–0.65 s** on a 16 GB laptop GPU (VAD 0.2 s + ASR 0.03–0.3 s + translation 0.2–0.35 s).
+- **Five languages** — Japanese, English, Korean, Chinese, Cantonese. Auto-detected, or lock one manually.
+- **Per-language ASR routing** — Japanese goes to a sherpa-onnx zipformer trained on Japanese (RTF ≈ 0.015, an order of magnitude faster than Whisper), Chinese/Cantonese to SenseVoice (with punctuation and casing), English and Korean to Whisper large-v3. All local, no network.
+- **Bilingual overlay** — original on one line, translation on the next; or translation only.
+- **Click-through** — by default the subtitle bar ignores the mouse so you can still click the video underneath.
+- **Whole sentences only** — partial hypotheses are displayed but never sent to the translator, so you spend far fewer tokens and the translation does not flicker every half second.
+- **Stable prefix** — text already on screen is never rewritten by the next hypothesis. Bright = confirmed, grey = still being heard.
+- **Single process capture** — optionally listen only to PotPlayer, a browser or a game, ignoring everything else (Windows 10 2004+).
+- **Local translation** — defaults to Ollama with `qwen3.5:9b`: free, offline, ~0.2 s per sentence. Falls back to a cloud backend if you configure one.
+- **Scrolling history** — the last few lines stay on screen, fading out like a danmaku track.
+- **Long-sentence mode** — each line can wrap to 1–12 rows instead of being cut off.
+- **Per-session transcript folder** — every run writes `transcript.txt`, `subtitle.srt` and `subtitle.vtt`, and asks whether to keep them when you quit.
+
+## Requirements
+
+- Windows 10 2004 or newer (process capture and WASAPI loopback need it)
+- NVIDIA GPU with ~3 GB free VRAM for Whisper large-v3 (CPU works, much slower)
+- [Ollama](https://ollama.com/) for local translation: `ollama pull qwen3.5:9b`
+- Python 3.12 only if you run from source
+
+## Install
+
+### Prebuilt
+
+Download the release, unzip it anywhere, run `LANlisten.exe`. Models are bundled in the release build (~5.4 GB total).
+
+### From source
+
+```powershell
+git clone https://github.com/IceiNate/LANlisten.git
+cd LANlisten
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+python download_models.py
+python LANlisten.py
+```
+
+`download_models.py` fetches what is missing; nothing else needs manual setup.
+
+## Usage
+
+```powershell
+python LANlisten.py                 # listen to the whole system
+python LANlisten.py --lang ja       # lock the source language
+python LANlisten.py --no-orig       # show Chinese only
+python LANlisten.py --process PotPlayerMini64.exe   # one app only
+python LANlisten.py --file sample.wav               # test with a file
+python LANlisten.py --list          # list loopback devices
+```
+
+Drag the bar to move it, scroll on it to resize, right-click it to lock the position.
+The tray icon has the rest: show/hide original text, history lines, and open the settings panel.
+
+### Configuration
+
+Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable from the tray panel too.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `lang` | `auto` | `auto`, `ja`, `en`, `ko`, `zh`, `yue` |
+| `asr_engine` | `auto` | `auto`, `whisper`, `sherpa` |
+| `mt_backend` | `local` | `local` (Ollama) or `cloud` |
+| `ollama_model` | `qwen3.5:9b` | any model you have pulled |
+| `ollama_num_ctx` | `2048` | must match the resident Ollama instance, or every request reloads the model (+5 s) |
+| `cloud_base` | `""` | Anthropic-Messages-compatible endpoint URL |
+| `cloud_models` | `[]` | model names, tried in order |
+| `cloud_token_env` | `LANLISTEN_API_KEY` | env var holding the API key |
+| `capture_mode` | `system` | `system` or `process` |
+| `target_process` | `""` | exe name or PID when `capture_mode` is `process` |
+| `silence_ms` | `200` | silence that ends a sentence |
+| `max_lines` | `2` | rows per line, 1–12 |
+| `history_count` | `3` | fading history lines, 0 disables |
+| `save_transcript` / `save_subtitle_file` | `true` | write txt / srt+vtt |
+| `ask_keep_transcript` | `true` | ask on exit whether to keep this session's files |
+
+### Subtitle files
+
+Every run creates its own folder under `%APPDATA%\LANlisten\transcripts\`, named after the
+start time (`2026-12-06_143012`):
+
+| File | Contents |
+|---|---|
+| `transcript.txt` | `[HH:MM:SS] (lang) original` followed by the indented translation |
+| `transcript.md` | the same as Markdown, ready to paste into notes or feed to an LLM |
+| `live.html` | auto-refreshing full-text page (every 2 s) — open it in a browser to read along live |
+| `subtitle.srt` | standard SubRip, timed to the speech — playable in any player |
+| `subtitle.vtt` | the same cues as WebVTT |
+
+For the live view, use tray → **实时全文（Markdown）**: it opens `live.html`, which reloads
+itself every two seconds so the text grows while you listen and scrolls to the newest line.
+The HTML shell exists because a browser does not render raw `.md` — it would just show source.
+
+On quit, if anything was written, a dialog asks whether to keep or delete that folder.
+Set `ask_keep_transcript` to `false` to keep everything silently, or `save_transcript` /
+`save_subtitle_file` to turn either output off entirely.
+
+### Measuring it
+
+The app prints a per-sentence breakdown to the log:
+
+```
+[rec] 待ってくれ。            ASR 31ms
+[mt ] 等等。                  190ms
+[e2e] 0.47s
+```
+
+## How it works
+
+| Module | Role |
+|---|---|
+| `capture.py` | WASAPI loopback capture of the default output device |
+| `pcapture.py` | per-process loopback via `ActivateAudioInterfaceAsync` (ctypes, no pywin32) |
+| `vadseg.py` | energy gate + Silero VAD, emits partial and final segments |
+| `asr.py` | faster-whisper wrapper (CUDA) |
+| `asr_sherpa.py` | sherpa-onnx wrapper for the Japanese zipformer and SenseVoice |
+| `asr_router.py` | picks an engine per language and falls back to Whisper on failure |
+| `mt.py` | local Ollama client, optional cloud client, sentence-level scheduler |
+| `overlay.py` | layered Win32 window (click-through, drag, resize, danmaku history) |
+| `tray.py`, `panel.py` | tray menu and settings window |
+| `LANlisten.py` | pipeline wiring and CLI |
+
+The subtitle window is a `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST` window updated with
+`UpdateLayeredWindow`, which is why it composites over fullscreen video without flicker and still
+lets clicks pass through.
+
+## Known limitations
+
+- **Not truly streaming** — a sentence is recognized after `silence_ms` of silence, so the first word appears 0.5–0.8 s after the speaker stops. A LocalAgreement/AlignAtt style prefix would fix this and is the main piece of future work.
+- **Korean goes to Whisper** — SenseVoice inserts spurious spaces between Korean syllables on short VAD-cut segments, so the router falls back to Whisper for `ko`.
+- **Big download** — Whisper large-v3 alone is 2.9 GB and is nearly incompressible.
+- **Windows only** — WASAPI and the Win32 layered window are the whole design.
+- **Not load-tested** — has run for hours, but there is no long-run soak test in CI.
+
+## Legal / disclaimer
+
+This is a subtitle and translation tool. It ships no content, no links, no scrapers, and no DRM circumvention.
+
+- You are responsible for what you point it at. Recording or transcribing copyrighted material may be restricted where you live; subtitles generated from a stream are for your own private viewing.
+- Speech recognition and machine translation are statistical. Output can be wrong, incomplete, or inappropriate. Never rely on it for safety-critical, medical, legal or financial information.
+- The optional cloud backend sends recognized text to whichever endpoint *you* configure. The default local backend sends nothing anywhere.
+- Nothing here is designed to defeat copy protection or redistribute copyrighted works.
+
+Provided under the MIT license, without warranty of any kind.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

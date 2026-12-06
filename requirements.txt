@@ -1,0 +1,17 @@
+# Runtime dependencies for LANlisten (Windows).
+# Install with:  .venv\Scripts\pip install -r requirements.txt
+
+faster-whisper==1.2.1
+ctranslate2==4.9.2
+sherpa-onnx==2.0.3
+soundcard==0.4.6
+soundfile==0.14.0
+av==19.0.2
+pystray==0.19.5
+pillow==13.0.0
+numpy==2.5.5
+onnxruntime==1.32.0
+httpx==0.29.0
+
+# Packaging (optional, only to build the exe)
+# pyinstaller==6.22.3

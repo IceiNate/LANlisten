@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller
+build/
+dist/
+*.spec.bak
+
+# Model weights are downloaded, never committed
+models/
+models-asr/
+*.onnx
+*.bin
+*.tar.bz2
+*.pt
+
+# Local runtime output
+*.log
+warn-*.txt
+build*.log
+installer/
+_stash_*/
+tmp*/
+
+# Local test harness (hard-codes absolute paths from the dev machine)
+tests/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Local config with machine-specific paths
+settings.local.json
