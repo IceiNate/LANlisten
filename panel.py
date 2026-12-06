@@ -10,6 +10,8 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
+import hot
+
 BG = "#16181D"
 CARD = "#1E2128"
 FG = "#E8EAEE"
@@ -19,15 +21,23 @@ ACC = "#4C9AFF"
 LANGS = [("自动识别", "auto"), ("日语", "ja"), ("英语", "en"), ("韩语", "ko"), ("中文", "zh")]
 EXPORTS = [("跟随显示内容", "auto"), ("原文 + 译文", "both"), ("仅原文", "orig"), ("仅译文", "trans")]
 
+HOT_HINT = ("一行一条：错=对         不带 = 的行是热词\n"
+            "例：ハイタン=ハイタイ / 泰坦尼克 / フォートナイト\n"
+            "保存后，下一条字幕就会按新规则显示；已上屏的字幕不会改。")
+
 
 class Panel:
-    def __init__(self, on_change, on_adjust, title="LANlisten 设置"):
+    def __init__(self, on_change, on_adjust, title="LANlisten 设置",
+                 on_hotwords=None, hotwords_path=None):
         self.on_change = on_change
         self.on_adjust = on_adjust
+        self.on_hotwords = on_hotwords or (lambda: None)
+        self.hot_path = hotwords_path
         self.title = title
         self.q: queue.Queue = queue.Queue()
         self.root = None
         self.win = None
+        self.editor = None
         self._loading = False
         self._built = False
         self._thread = None
@@ -39,6 +49,9 @@ class Panel:
 
     def open(self):
         self.q.put(("open", None))
+
+    def edit_hotwords(self):
+        self.q.put(("hotwords", None))
 
     def stop(self):
         self.q.put(("quit", None))
@@ -132,6 +145,16 @@ class Panel:
                                     values=[n for n, _ in EXPORTS], width=18)
         self.cmb_exp.pack(side="left")
         self.cmb_exp.bind("<<ComboboxSelected>>", self._on_export)
+
+        # Hotword dictionary (hotwords.txt): simple text rules, no need to restart
+        hotrow = tk.Frame(wrap, bg=BG)
+        hotrow.pack(fill="x", pady=(0, 12))
+        tk.Label(hotrow, text="热词替换", bg=BG, fg=FG, width=9, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        tk.Button(hotrow, text="编辑热词", command=self._show_editor, bg=CARD, fg=FG,
+                  activebackground="#2A2F38", activeforeground=FG, relief="flat",
+                  bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
+            side="left", ipadx=10, ipady=3)
 
         # Adjust mode
         self.btn_adjust = tk.Button(wrap, text="调整字幕框位置", command=self._toggle_adjust,
@@ -255,6 +278,111 @@ class Panel:
         except Exception:  # noqa: BLE001
             pass
 
+    # ---------- Hotword editor ----------
+    def _show_editor(self):
+        """Open the dictionary editor on the tk thread (that is where we already are)."""
+        if not self._built:
+            return
+        if self.editor is not None:
+            try:
+                self.editor.deiconify()
+                self.editor.lift()
+                self.editor.focus_force()
+                return
+            except Exception:  # noqa: BLE001
+                self.editor = None
+        try:
+            self._build_editor()
+        except Exception as e:  # noqa: BLE001
+            print(f"[panel] 打开热词编辑器失败: {e}", flush=True)
+
+    def _build_editor(self):
+        path = self.hot_path or hot.hotwords_path()
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                body = f.read()
+        except FileNotFoundError:
+            body = "".join(f"# {ln}\n" for ln in hot.HINT_HEADER)
+        except Exception as e:  # noqa: BLE001
+            body = f"# 读取失败：{e}\n"
+
+        ed = tk.Toplevel(self.root)
+        ed.title("LANlisten 热词")
+        ed.configure(bg=BG)
+        ed.protocol("WM_DELETE_WINDOW", self._close_editor)
+        ed.attributes("-topmost", True)
+        W, H = 520, 460
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        ed.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(40, (sh - H) // 3)}")
+
+        tk.Label(ed, text="热词与替换规则", bg=BG, fg=FG,
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
+        tk.Label(ed, text=HOT_HINT, bg=BG, fg=SUB, justify="left",
+                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=14)
+
+        box = tk.Frame(ed, bg=BG)
+        box.pack(fill="both", expand=True, padx=14, pady=(8, 8))
+        txt = tk.Text(box, bg=CARD, fg=FG, insertbackground=FG, relief="flat", bd=0,
+                      wrap="word", font=("Cascadia Mono", 10), undo=True,
+                      padx=8, pady=8, height=14)
+        sb = tk.Scrollbar(box, command=txt.yview, bg=CARD, troughcolor=BG,
+                          relief="flat", bd=0, width=10)
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        txt.insert("1.0", body)
+
+        status = tk.Label(ed, text=f"{path}", bg=BG, fg=SUB, anchor="w",
+                          font=("Microsoft YaHei UI", 8))
+        status.pack(fill="x", padx=14)
+
+        btns = tk.Frame(ed, bg=BG)
+        btns.pack(fill="x", padx=14, pady=(4, 12))
+
+        def save():
+            text = txt.get("1.0", "end")
+            words, rules = [], []
+            for line in text.splitlines():
+                got = hot.parse_line(line)
+                if got is None:
+                    continue
+                if got[0] == "rule":
+                    rules.append(got[1])
+                else:
+                    words.append(got[1])
+            try:
+                hot.write_file(words, rules, path)
+            except Exception as e:  # noqa: BLE001
+                status.config(text=f"保存失败：{e}", fg="#FF7A7A")
+                return
+            status.config(text=f"已保存 {len(rules)} 条替换、{len(words)} 个热词 → {path}", fg="#5AD18A")
+            # The pipeline reloads the file and the next subtitle uses the new rules
+            try:
+                self.on_hotwords()
+            except Exception:  # noqa: BLE001
+                pass
+
+        tk.Button(btns, text="保存", command=save, bg=ACC, fg="#FFFFFF",
+                  activebackground="#3B82F6", activeforeground="#FFFFFF", relief="flat",
+                  bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
+            side="right", ipadx=18, ipady=5)
+        tk.Button(btns, text="取消", command=self._close_editor, bg=CARD, fg=FG,
+                  activebackground="#2A2F38", activeforeground=FG, relief="flat",
+                  bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
+            side="right", ipadx=14, ipady=5, padx=(0, 8))
+        ed.bind("<Control-s>", lambda _e: save())
+        ed.after(120, lambda: txt.focus_force())
+        self.editor = ed
+        self._editor_text = txt
+
+    def _close_editor(self):
+        try:
+            if self.editor is not None:
+                self.editor.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+        self.editor = None
+
     # ---------- Sync ----------
     def _set_widgets(self, cfg: dict):
         if not self._built:
@@ -308,7 +436,10 @@ class Panel:
                 elif kind == "adjust":
                     self.btn_adjust.config(text="锁定字幕框" if val else "调整字幕框位置",
                                            bg="#2D4A6B" if val else CARD)
+                elif kind == "hotwords":
+                    self._show_editor()
                 elif kind == "quit":
+                    self._close_editor()
                     self._hide()
                     self.root.quit()
                     return

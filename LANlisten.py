@@ -39,6 +39,8 @@ _safe_stdio()
 import config as C
 from asr_router import AsrRouter
 from capture import LoopbackCapture, list_loopback_devices
+from hot import Replacer
+from norm import apply as tidy_text
 from mt import Ctx, LocalTranslator, clean_out, is_junk, load_token, make_translator
 from overlay import SubtitleOverlay, display_mode
 from liveview import LiveView
@@ -128,6 +130,13 @@ class Pipeline:
             print(f"[mt] cloud token unavailable (local backend is unaffected): {e}", flush=True)
 
         self.asr_q: queue.Queue = queue.Queue(maxsize=3)
+        # Hotword dictionary + post-ASR replacement (hotwords.txt + config), reusable
+        self.replacer = Replacer.from_config(self.cfg, verbose=DBG)
+        if self.replacer.active:
+            print(f"[hot] 规则就绪：{len(self.replacer)} 条替换、{len(self.replacer.hotwords)} 个热词", flush=True)
+        # Number normalisation (zh/ja) and Japanese punctuation restoration
+        self.normalize_numbers = bool(self.cfg.get("normalize_numbers", True))
+        self.ja_punctuate = bool(self.cfg.get("ja_punctuate", True))
         self.last_partial_src = ""
         self.last_final_src = ""
         # Stable prefix: source text confirmed final / previous frame's partial hypothesis
@@ -330,7 +339,8 @@ class Pipeline:
                   "max_lines", "history_count", "show_original", "subtitle_mode",
                   "export_mode", "anchor_x", "anchor_y", "idle_clear_s",
                   "tick_ms", "partial_interval_s", "min_partial_chars", "partial_min_growth_ms",
-                  "hotwords", "replace_rules", "normalize_numbers", "ja_punctuate",
+                  "hotwords", "replace_rules", "hotword_fuzzy", "hotword_fuzzy_sim",
+                  "normalize_numbers", "ja_punctuate",
                   "hotkeys", "obs_port", "mic_mode", "mic_device", "mic_gain",
                   "target_langs", "asr_max_engines"):
             if k in patch and patch[k] is not None:
@@ -343,6 +353,16 @@ class Pipeline:
         self.partial_min_growth_s = max(0.02, float(self.cfg.get("partial_min_growth_ms") or 150) / 1000)
         self.seg.set_params(tick_ms=self.tick_ms, partial_interval_s=self.partial_interval_s,
                             partial_min_growth_s=self.partial_min_growth_s)
+        # Hotword/replacement edits (settings page or the dictionary file) take effect now
+        if any(k in patch for k in ("hotwords", "replace_rules", "hotword_fuzzy", "hotword_fuzzy_sim")):
+            self.replacer = Replacer.from_config(self.cfg, verbose=DBG)
+            print(f"[hot] 规则更新：{len(self.replacer)} 条替换、{len(self.replacer.hotwords)} 个热词",
+                  flush=True)
+        # Text-tidying switches can be flipped live too
+        if any(k in patch for k in ("normalize_numbers", "ja_punctuate")):
+            self.normalize_numbers = bool(self.cfg.get("normalize_numbers", True))
+            self.ja_punctuate = bool(self.cfg.get("ja_punctuate", True))
+            print(f"[norm] 数字规范化={self.normalize_numbers}、日语句读={self.ja_punctuate}", flush=True)
         self.overlay.apply_cfg()
 
     def _drop_pending_partials(self):
@@ -401,6 +421,32 @@ class Pipeline:
         if not text or is_junk(text):
             return
 
+        # --- number normalisation / Japanese punctuation ------------------------
+        # Runs before the hotword pass so rules, overlay, transcript and MT all see
+        # the same string; the draft branch below re-anchors the committed prefix.
+        if self.normalize_numbers or self.ja_punctuate:
+            text = tidy_text(text, res.get("lang") or self.cfg.get("lang") or "",
+                             numbers=self.normalize_numbers, punctuate_ja=self.ja_punctuate)
+            if not text or is_junk(text):
+                return
+
+        # --- hotwords / replacement rules -------------------------------------
+        # Applied right after clean_out(), before the overlay, the translator and any
+        # file write, so screen / history / archive / MT input all see the same text.
+        # A dict is kept only when a rule actually fired, so the common case stays cheap.
+        if self.replacer.active:
+            raw = text
+            text = self.replacer.apply(text)
+            if text != raw:
+                # The confirmed prefix must be *the same characters of the same output*,
+                # not the same count: a rule that shortened the sentence would otherwise
+                # leave the last character or two un-highlighted. Recommitting (grow-only)
+                # restores the two-colour split without ever letting text go backwards.
+                self._utt_committed = _lcp(self._utt_committed, text)
+                self._utt_last_hyp = text
+        if not text or is_junk(text):
+            return
+
         # "orig" never draws or saves a translation, so don't pay for the MT model at all
         orig_only = display_mode(self.cfg) == "orig"
 
@@ -443,7 +489,7 @@ class Pipeline:
             self.stats["asr"].append(res["ms"])
 
         lang = res.get("lang") or self.cfg.get("lang") or "en"
-        dur = (len(audio) / 16000.0) if kind == "final" else 0.0
+        dur = (len(audio) / 16000.0) if (kind == "final" and audio is not None) else 0.0
         if orig_only:
             # Source-only mode: show and save straight away, no translation request
             self._emit_final(text, "", lang, t_recv, res["ms"], 0.0, dur)
@@ -506,6 +552,13 @@ class Pipeline:
         t0 = time.perf_counter()
         out = await self.translator.translate(text, lang, self.ctx)
         mt_ms = (time.perf_counter() - t0) * 1000
+        # A dict here means "this translation was made from longer/shorter text than
+        # `text`": the video ran on without the audio (see _emit_tail) and the picture
+        # has moved past the sentence, so the line is dropped instead of shown late.
+        if isinstance(out, dict):
+            self.dropped += 1
+            print(f"[mt] 跳过（画面已越过这一句）: {text}", flush=True)
+            return
         if not out:
             return
         self._last_mt = (_norm(text), out)
@@ -697,6 +750,8 @@ class Pipeline:
             print(f"[app] 草稿更新间隔 n={len(gaps)}"
                   f"  p50={_pct(gaps, 0.5) * 1000:.0f}ms  p95={_pct(gaps, 0.95) * 1000:.0f}ms"
                   f"  草稿ASR均值={np.mean(pd):.0f}ms  max={max(pd):.0f}ms", flush=True)
+        if self.replacer.active:
+            print(f"[hot] 本次统计：{self.replacer.summary()}", flush=True)
 
 
 # ---------------- Process-level helpers ----------------

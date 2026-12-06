@@ -72,10 +72,11 @@ def make_icon(state: str, size: int = 64) -> Image.Image:
 class Tray:
     def __init__(self, on_toggle, on_clear, on_quit, on_adjust, on_orig,
                  on_settings, on_open_log, on_open_dir, state="boot", on_hist=None,
-                 on_transcripts=None, on_live=None, on_mode=None):
+                 on_transcripts=None, on_live=None, on_mode=None, on_hotwords=None):
         self.on_hist = on_hist or (lambda: None)
         self.on_transcripts = on_transcripts or (lambda: None)
         self.on_live = on_live or (lambda: None)
+        self.on_hotwords = on_hotwords or (lambda: None)
         self.hist = True
         self.on_toggle = on_toggle
         self.on_clear = on_clear
@@ -125,6 +126,7 @@ class Tray:
             pystray.MenuItem("保留历史字幕", lambda i, it: self.on_hist(),
                              checked=lambda i: self.hist),
             pystray.MenuItem("设置…", lambda i, it: self.on_settings()),
+            pystray.MenuItem("编辑热词", lambda i, it: self.on_hotwords()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("打开日志", lambda i, it: self.on_open_log()),
             pystray.MenuItem("打开配置文件夹", lambda i, it: self.on_open_dir()),

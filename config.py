@@ -58,9 +58,24 @@ DEFAULTS = {
     # A draft must contain at least this much *new* audio on top of `partial_interval_s`;
     # otherwise a pause would keep re-sending the same text (150 ms ≈ one mora of speech).
     "partial_min_growth_ms": 150,
+    # --- hotword dictionary + post-ASR replacement ---------------------------
+    # Extra rules live in %APPDATA%\LANlisten\hotwords.txt ("wrong=right" per line).
+    "hotwords": [],
+    "replace_rules": {},
+    # Repair a misheard hotword (one or two characters) back to its canonical spelling.
+    # >= this similarity; 0.72 keeps ordinary words untouched.
+    "hotword_fuzzy": True,
+    "hotword_fuzzy_sim": 0.72,
     # Drafts shorter than this many characters are dropped (counted after cleaning).
     # Keeps 1~2 character noise from flashing on screen; 4 works for ja/zh/ko.
     "min_partial_chars": 4,
+    # --- text tidying (see norm.py) -------------------------------------------
+    # Rewrite 三百二十五 / 三点五 / 百分之三十 as 325 / 3.5 / 30%. Conservative:
+    # idioms (一流, 万一, 十分) and non-quantities are never touched.
+    "normalize_numbers": True,
+    # Japanese has no spaces and the local models return almost no punctuation:
+    # add a trailing 。 and a comma after a leading conjunction (しかし、…).
+    "ja_punctuate": True,
     "capture_mode": "system",
     "target_process": "",
     "target_tree": True,
