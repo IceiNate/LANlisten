@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 
 import numpy as np
 import soundcard as sc
@@ -143,14 +144,30 @@ class LoopbackCapture:
     """
 
     def __init__(self, device_name: str | None = None, on_frame=None, verbose: bool = True,
-                 mic_mode: str = "off", mic_device: str | None = None, mic_gain: float = 1.0):
+                 mic_mode: str = "off", mic_device: str | None = None, mic_gain: float = 1.0,
+                 on_error: Callable[[str], None] | None = None,
+                 stall_timeout_s: float = 5.0):
         self.on_frame = on_frame
+        self.on_error = on_error
         self.verbose = verbose
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.device_name = device_name
         self.err: str | None = None
+        # A non-fatal notice (e.g. "microphone unavailable, still capturing system audio").
+        # Kept separate from `err` so the UI can tell a degraded capture from a dead one.
+        self.warn: str | None = None
+        self.last_read_error: str | None = None
         self.started = threading.Event()
+        # The error callback must fire exactly once, no matter which thread notices first.
+        self._err_lock = threading.Lock()
+        self._err_reported = False
+        try:
+            self.stall_timeout_s = float(stall_timeout_s)
+        except (TypeError, ValueError):
+            self.stall_timeout_s = 5.0
+        if not self.stall_timeout_s > 0:   # also rejects NaN
+            self.stall_timeout_s = 5.0
         self.mic_mode = str(mic_mode or "off").lower()
         if self.mic_mode not in MIC_MODES:
             self.mic_mode = "off"
@@ -226,8 +243,40 @@ class LoopbackCapture:
             else:
                 self._pick_and_capture()
         except Exception as e:  # noqa: BLE001
-            self.err = f"采集线程异常: {e}"
-            print(f"[capture] {self.err}", flush=True)
+            self._report_error(f"采集线程异常: {e}")
+
+    def _report_error(self, msg: str):
+        """Record a fatal capture error, surfacing it to the UI exactly once.
+
+        `self.err` always carries the latest message (the existing external contract), but
+        the print and the `on_error` callback happen only on the first report: a dead device
+        can otherwise produce one message per 20 ms block until the user notices.
+        """
+        self.err = msg
+        with self._err_lock:
+            if self._err_reported:
+                return
+            self._err_reported = True
+        print(f"[capture] {msg}", flush=True)
+        cb = self.on_error
+        if cb is not None:
+            try:
+                cb(msg)
+            except Exception as e:  # noqa: BLE001
+                # A broken handler must never take down the capture thread.
+                print(f"[capture] on_error 异常: {e}", flush=True)
+
+    def _warn(self, msg: str):
+        """Record a non-fatal capture problem (degradation).  Never calls `on_error`."""
+        self.warn = msg
+        print(f"[capture] {msg}", flush=True)
+
+    def _stalled(self, last_data: float) -> bool:
+        return (time.monotonic() - last_data) >= self.stall_timeout_s
+
+    def _stall_message(self, what: str) -> str:
+        return (f"采集设备似乎已断开（{self.stall_timeout_s:g} 秒没有数据），"
+                f"请检查{what}")
 
     def _emit(self, frame: np.ndarray):
         if self.on_frame is not None:
@@ -243,88 +292,130 @@ class LoopbackCapture:
             print(f"[capture] 设备: {mic.name}", flush=True)
         if self.mic_mode == "mix":
             self._spawn_mic()
-        # Ask for 16k first (WASAPI converts), fall back to 48k with our own decimation
+        # Ask for 16k first (WASAPI converts), fall back to 48k with our own decimation.
+        # A failed attempt only means "try the next format"; the capture is reported dead
+        # once every format has failed, so one bad guess does not consume the one-shot
+        # error callback.
+        last = ""
         for req_sr, ch in ((SR, 1), (48000, 2), (44100, 2)):
             try:
                 self._capture_loop(mic, req_sr, ch)
                 return
             except Exception as e:  # noqa: BLE001
-                self.err = f"{req_sr}Hz/{ch}ch 失败: {e}"
-                print(f"[capture] {self.err}", flush=True)
+                last = f"{req_sr}Hz/{ch}ch 失败: {e}"
                 if self._stop.is_set():
                     return
-        print("[capture] 所有采样率均失败，放弃", flush=True)
+        self._report_error(f"系统声回路打不开，所有采样率均失败（{last}），采集已停止")
 
     def _pick_and_capture_mic(self):
         mic = self._pick_mic()
         self.mic_name = mic.name
         self.device_name = mic.name
         print(f"[capture] 麦克风: {mic.name}", flush=True)
+        last = ""
         for req_sr, ch in ((SR, 1), (48000, 1)):
             try:
                 self._mic_capture(mic, req_sr, ch)
                 return
             except Exception as e:  # noqa: BLE001
-                self.err = f"麦克风 {req_sr}Hz/{ch}ch 失败: {e}"
-                print(f"[capture] {self.err}", flush=True)
+                last = f"麦克风 {req_sr}Hz/{ch}ch 失败: {e}"
                 if self._stop.is_set():
                     return
-        print("[capture] 麦克风打不开，放弃", flush=True)
+        # mic_mode="only": the microphone *is* the clock, so this is fatal.
+        self._report_error(f"麦克风打不开，采集已停止（{last}）")
 
     def _spawn_mic(self):
         """Open the microphone on its own thread; on failure fall back to loopback only."""
         try:
             mic = self._pick_mic()
         except Exception as e:  # noqa: BLE001
-            print(f"[capture] 找不到麦克风（{e}），只抓系统声音", flush=True)
+            # Degradation, not failure: system audio still clocks the captions.
+            self._warn(f"找不到麦克风（{e}），只抓系统声音")
             return
         self.mic_name = mic.name
         self._bus.add_source("mic")
         print(f"[capture] 麦克风混入: {mic.name}", flush=True)
 
         def run():
+            last = ""
             for req_sr, ch in ((SR, 1), (48000, 1)):
                 try:
                     self._mic_capture(mic, req_sr, ch)
                     return
                 except Exception as e:  # noqa: BLE001
-                    print(f"[capture] 麦克风 {req_sr}Hz/{ch}ch 失败: {e}", flush=True)
+                    last = f"麦克风 {req_sr}Hz/{ch}ch 失败: {e}"
                     if self._stop.is_set():
                         return
             self._bus.drop_source("mic")
-            print("[capture] 麦克风不可用，混音降级为只听系统声音", flush=True)
+            self._warn(f"麦克风不可用（{last}），混音降级为只听系统声音")
 
         threading.Thread(target=run, name="mic", daemon=True).start()
 
+    def _read(self, rec, n: int):
+        """One block from the device, or None when the read yields no audio.
+
+        A recorder that raises is a device that has gone away; the exception is swallowed
+        here so the stall watchdog can decide, rather than burning through the list of
+        sample rates in a tight retry loop.
+        """
+        try:
+            block = rec.record(numframes=n)
+        except Exception as e:  # noqa: BLE001
+            self.last_read_error = f"{type(e).__name__}: {e}"
+            return None
+        if block is None or len(block) == 0:
+            return None
+        return block
+
     def _capture_loop(self, mic, req_sr: int, ch: int):
-        with mic.recorder(samplerate=req_sr, channels=ch,
-                          blocksize=int(req_sr * FRAME_MS / 1000)) as rec:
+        n = int(req_sr * FRAME_MS / 1000)
+        with mic.recorder(samplerate=req_sr, channels=ch, blocksize=n) as rec:
             self.started.set()
             print(f"[capture] 启动 {req_sr}Hz x{ch}ch  ({mic.name})", flush=True)
+            last_data = time.monotonic()
             while not self._stop.is_set():
-                block = rec.record(numframes=int(req_sr * FRAME_MS / 1000))
-                if block is None or len(block) == 0:
+                block = self._read(rec, n)
+                a = _to_mono(block) if block is not None else None
+                if a is None or a.size == 0:
+                    if self._stalled(last_data):
+                        # Unplugged / switched output / audio service restarted. Report once
+                        # and leave the loop instead of retrying every 20 ms forever.
+                        self._report_error(self._stall_message("输出设备"))
+                        return
+                    if self._stop.wait(FRAME_MS / 1000.0):
+                        return
                     continue
-                a = _to_mono(block)
-                if a.size == 0:
-                    continue
+                # Any block, silent or not, means the device is alive: silence is not deafness.
+                last_data = time.monotonic()
                 if req_sr != SR:
                     a = _decimate(a, req_sr, SR)
                 for frame in self._bus.push("loopback", a):
                     self._emit(frame)
 
     def _mic_capture(self, mic, req_sr: int, ch: int):
-        with mic.recorder(samplerate=req_sr, channels=ch,
-                          blocksize=int(req_sr * FRAME_MS / 1000)) as rec:
+        n = int(req_sr * FRAME_MS / 1000)
+        with mic.recorder(samplerate=req_sr, channels=ch, blocksize=n) as rec:
             if self.mic_mode == "only":
                 self.started.set()
+            last_data = time.monotonic()
             while not self._stop.is_set():
-                block = rec.record(numframes=int(req_sr * FRAME_MS / 1000))
-                if block is None or len(block) == 0:
+                block = self._read(rec, n)
+                a = _to_mono(block) if block is not None else None
+                if a is None or a.size == 0:
+                    if self._stalled(last_data):
+                        if self.mic_mode == "only":
+                            # The microphone clocks the stream, so losing it is fatal.
+                            self._report_error(self._stall_message("麦克风"))
+                        else:
+                            # System audio still clocks it: just drop the dead microphone.
+                            self._bus.drop_source("mic")
+                            self._warn(f"麦克风 {self.stall_timeout_s:g} 秒没有数据，"
+                                       f"混音降级为只听系统声音")
+                        return
+                    if self._stop.wait(FRAME_MS / 1000.0):
+                        return
                     continue
-                a = _to_mono(block)
-                if a.size == 0:
-                    continue
+                last_data = time.monotonic()
                 if req_sr != SR:
                     a = _decimate(a, req_sr, SR)
                 for frame in self._bus.push("mic", a):
