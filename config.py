@@ -65,7 +65,7 @@ DEFAULTS = {
     # Repair a misheard hotword (one or two characters) back to its canonical spelling.
     # >= this similarity; 0.72 keeps ordinary words untouched.
     "hotword_fuzzy": True,
-    "hotword_fuzzy_sim": 0.72,
+    "hotword_fuzzy_sim": 0.70,
     # Drafts shorter than this many characters are dropped (counted after cleaning).
     # Keeps 1~2 character noise from flashing on screen; 4 works for ja/zh/ko.
     "min_partial_chars": 4,

@@ -192,6 +192,8 @@ class Replacer:
 
     def __init__(self, hotwords=(), rules=(), fuzzy_sim: float = DEFAULT_FUZZY_SIM,
                  verbose: bool = False, allow_fuzzy: bool = True):
+        if isinstance(rules, dict):
+            rules = [[k, v] for k, v in rules.items()]
         exact: dict[str, str] = {}
         for a, b in [self._pair(r) for r in rules]:
             if a is not None:
@@ -293,7 +295,7 @@ class Replacer:
             return None
         picks = []
         for table, replaced in ((self.exact, True), (self.spelled, False)):
-            key = _longest(text, table, i, c_end)
+            key = _longest(text, table, i, len(text))
             if key is not None:
                 picks.append((len(key), key, table[key], replaced))
         if not picks:
@@ -320,11 +322,18 @@ class Replacer:
             return None
         best = None
         for cut in range(_chunk_end(text, i), i + MIN_FUZZY_KEYS - 1, -1):
+            if text[cut - 1] in _OPENERS:
+                # Ending the window on a particle would let the matcher spend the
+                # particle as the hotword's last kana (「タイタニクは」 -> 「タイタニック」).
+                # One character earlier the same repair fires and keeps it.
+                continue
             got = self._fuzzy_at(text, i, cut)
             if got is None or got[3] <= i:
                 continue
             _word, _src, _score, hit_end = got
-            if hit_end >= cut or (text[hit_end] in _OPENERS and hit_end + 1 == cut):
+            keeps_particle = (hit_end < len(text) and text[hit_end] in _OPENERS
+                              and hit_end + 1 == cut)
+            if hit_end >= cut or keeps_particle:
                 if best is None or got[3] > best[3]:
                     best = got
         return best
@@ -395,7 +404,7 @@ class Replacer:
                 got = self._repair_at(text, i, c_start)
                 if got is not None:
                     word, src, _score, hit_end = got
-                    yield (i, hit_end, src, word, True)
+                    yield (i, hit_end, src, word, False)
                     i = max(hit_end, i + 1)
                     continue
                 i += 1
