@@ -383,6 +383,10 @@ class SubtitleOverlay:
 
     # ---------- Public API ----------
     def start(self, timeout: float = 5.0):
+        # Start at most once: a second call builds another window and the first one is
+        # never reclaimed (两个 LANlistenOverlay，其中一个永远停在 16x16 隐藏).
+        if self._thread is not None and self._thread.is_alive():
+            return
         self._thread = threading.Thread(target=self._run, name="overlay", daemon=True)
         self._thread.start()
         self._ready.wait(timeout)
@@ -392,6 +396,7 @@ class SubtitleOverlay:
             user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
         if self._thread:
             self._thread.join(timeout=2.0)
+        self._thread = None
         self.hwnd = None
 
     def set_subtitle(self, original: str, translation: str, provisional: bool = False,

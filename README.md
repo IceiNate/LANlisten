@@ -296,6 +296,12 @@ VRAM for the 9B model, no added latency — end to end is just `VAD + ASR`. Expo
 `transcript.txt/.md/.html` and `subtitle.srt/.vtt` then contain the source text only, with no
 blank lines or empty translation cues.
 
+The same fallback covers a translator that is unavailable for other reasons — Ollama not running,
+model not pulled, cloud key rejected. The recognised sentence is still shown on the subtitle bar,
+still written to the transcript and the history, just without a translation, and a one-time error
+state says why. Before, such a sentence was dropped entirely: the subtitle bar never appeared, so
+it looked as if nothing had been recognised at all.
+
 If instead you want *bilingual on screen but source-only on disk*, keep the display mode on
 `both` and set **export content** to `orig`:
 

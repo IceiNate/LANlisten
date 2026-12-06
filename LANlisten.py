@@ -751,6 +751,9 @@ class Pipeline:
 
     async def _do_translate(self, kind, text, lang, t_recv, asr_ms, dur=0.0):
         if self.translator is None:
+            # 翻译后端没起来（最常见的是 ollama 不在）时以前直接 return：这句既不
+            # 显示也不落盘，用户看到的就是"一直没识别出东西"。
+            self._show_source_only(kind, text, lang, t_recv, asr_ms, dur)
             return
         if DBG:
             print(f"[dbg] MT <<{text}>> lang={lang} asr={asr_ms:.0f}ms", flush=True)
@@ -765,13 +768,12 @@ class Pipeline:
             # 正文不进日志（打包版的 stdout 就是 LANlisten.log）
             print("[mt] 跳过（画面已越过这一句）", flush=True)
             return
-        if out is None:
-            # 翻译后端整体不可用时是静默失败：字幕只剩原文，用户不知道为什么
-            if not self._mt_err_notified:
+        if not out:
+            # 译文为空（None 或空串）时同样不能吞掉原文：退回"只显示原文"。
+            if out is None and not self._mt_err_notified:
                 self._mt_err_notified = True
                 self._state("error", "[mt] 翻译失败，字幕只显示原文")
-            return
-        if not out:
+            self._show_source_only(kind, text, lang, t_recv, asr_ms, dur)
             return
         self._last_mt = (_norm(text), out)
         if DBG:
@@ -782,6 +784,14 @@ class Pipeline:
         else:
             self.overlay.set_subtitle(text, out, provisional=True)
             self._obs_push("partial", text, out)
+
+    def _show_source_only(self, kind, text, lang, t_recv, asr_ms, dur=0.0):
+        """Translation unavailable: show and save the original instead of dropping it."""
+        if kind == "final":
+            self._emit_final(text, "", lang, t_recv, asr_ms, 0.0, dur)
+        else:
+            self.overlay.set_subtitle(text, "", provisional=True)
+            self._obs_push("partial", text, "")
 
     def _emit_final(self, text, out, lang, t_recv, asr_ms, mt_ms, dur=0.0):
         if out and self.ctx:
