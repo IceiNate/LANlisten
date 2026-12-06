@@ -274,6 +274,14 @@ def _text_layer(lines: list[str], px: int, color, line_gap: float = 1.22,
     return img.crop(img.getbbox() or (0, 0, 1, 1))
 
 
+def display_mode(cfg: dict) -> str:
+    """Which layers to draw: "both" | "orig" | "trans". Old show_original still honored."""
+    m = str(cfg.get("subtitle_mode") or "").strip().lower()
+    if m in ("both", "orig", "trans"):
+        return m
+    return "both" if cfg.get("show_original", True) else "trans"
+
+
 class SubtitleOverlay:
     """cfg is owned externally (dict); call apply_cfg after changing it to take effect."""
 
@@ -644,17 +652,26 @@ class SubtitleOverlay:
             committed = len(orig)      # for a final line, all original text counts as confirmed
 
         adjust = self._adjust
+        mode = display_mode(self.cfg)
+        want_orig = mode in ("both", "orig")
+        want_trans = mode in ("both", "trans")
         if not orig and not trans:
             if not adjust:
                 return Image.new("RGBA", (2, 2), (0, 0, 0, 0))
-            orig, trans, prov = "拖动移动 · 滚轮缩放 · 右键锁定", "", True
+            hint = "拖动移动 · 滚轮缩放 · 右键锁定"
+            orig, trans, prov = (hint, "", True) if want_orig else ("", hint, True)
 
         max_w = int(self.screen_w * float(self.cfg.get("width_ratio", 0.80)))
         base_zh, base_orig = self._base_px()
+        height_ratio = max(0.30, min(0.95,
+                                    float(self.cfg.get("max_height_ratio", 0.72) or 0.72)))
         max_lines = max(1, min(12, int(self.cfg.get("max_lines") or 2)))
-        # Must not exceed roughly 3/4 of the screen height, or the box would be pushed off-screen
-        budget = max(1, int((self.screen_h * 0.72) / max(1, int(base_zh * 1.42))))
+        # Stay inside the height ceiling, or the box would be pushed off-screen
+        budget = max(1, int((self.screen_h * height_ratio) / max(1, int(base_zh * 1.42))))
         max_lines = min(max_lines, budget)
+        gap = int(self.screen_h * 0.006)
+        pad_x, pad_y = int(base_zh * 0.85), int(base_zh * 0.42)
+        cap_h = int(self.screen_h * height_ratio)
 
         # History stack, oldest to newest; older lines fade more (like danmaku scrolling up)
         hist_layers: list[tuple[Image.Image, int]] = []
@@ -665,7 +682,12 @@ class SubtitleOverlay:
             if hist:
                 hpx = max(14, int(base_zh * 0.78))
                 for k, (o, t) in enumerate(hist):
-                    txt = (t or o).strip()
+                    if mode == "orig":
+                        txt = o.strip()
+                    elif mode == "trans":
+                        txt = t.strip()
+                    else:
+                        txt = (t or o).strip()
                     if not txt:
                         continue
                     hlines = _wrap(txt, hpx, max_w * 0.86)
@@ -681,7 +703,7 @@ class SubtitleOverlay:
 
         zh_lines: list[str] = []
         zh_px = base_zh
-        if trans:
+        if trans and want_trans:
             for shrink in (1.0, 0.92, 0.85, 0.78, 0.72):
                 zh_px = max(16, int(base_zh * shrink))
                 zh_lines = _wrap(trans, zh_px, max_w * 0.92)
@@ -691,7 +713,7 @@ class SubtitleOverlay:
                 zh_lines = zh_lines[:max_lines]
 
         orig_lines: list[str] = []
-        if orig and self.cfg.get("show_original", True):
+        if orig and want_orig:
             orig_lines = _wrap(orig, base_orig, max_w * 0.92)
             if len(orig_lines) > max_lines:
                 orig_lines = orig_lines[:max_lines]
@@ -699,41 +721,54 @@ class SubtitleOverlay:
         zh_col = (232, 232, 232, 255) if prov else (255, 255, 255, 255)
         orig_col = (172, 176, 184, 255)
 
-        layers: list[tuple[Image.Image, int]] = []
-        if orig_lines:
-            # Two colors: draw the full string in dark gray first, then paint the "confirmed prefix"
-            # in bright color over the same spot. The prefix is always a prefix of the whole string
-            # and the wrap points match exactly, so (0,0) alignment holds. Never crop either pass
-            # (top-left is the same ink baseline origin), or the box would jump between states.
-            oimg = _text_layer(orig_lines, base_orig, orig_col, crop=False)
-            if 0 < committed <= len(orig):
-                pre_lines = _wrap(orig[:committed], base_orig, max_w * 0.92)
-                if pre_lines:
-                    bright = _text_layer(pre_lines[:len(orig_lines)], base_orig,
-                                         (243, 245, 250, 255), crop=False)
-                    if bright.width <= oimg.width and bright.height <= oimg.height:
-                        oimg = oimg.copy()
-                        oimg.alpha_composite(bright, (0, 0))
-            layers.append((oimg, int(base_orig * 0.30)))
-        if zh_lines:
-            layers.append((_text_layer(zh_lines, zh_px, zh_col), int(zh_px * 0.12)))
+        def _build_layers(o_lines: list[str], z_lines: list[str]):
+            ls: list[tuple[Image.Image, int]] = []
+            if o_lines:
+                # Two colors: draw the full string in dark gray first, then paint the
+                # "confirmed prefix" in bright color over the same spot. The prefix is
+                # always a prefix of the whole string and the wrap points match exactly,
+                # so (0,0) alignment holds. Never crop either pass (top-left is the same
+                # ink baseline origin), or the box would jump between states.
+                oimg = _text_layer(o_lines, base_orig, orig_col, crop=False)
+                if 0 < committed <= len(orig):
+                    pre_lines = _wrap(orig[:committed], base_orig, max_w * 0.92)
+                    if pre_lines:
+                        bright = _text_layer(pre_lines[:len(o_lines)], base_orig,
+                                             (243, 245, 250, 255), crop=False)
+                        if bright.width <= oimg.width and bright.height <= oimg.height:
+                            oimg = oimg.copy()
+                            oimg.alpha_composite(bright, (0, 0))
+                ls.append((oimg, int(base_orig * 0.30)))
+            if z_lines:
+                ls.append((_text_layer(z_lines, zh_px, zh_col), int(zh_px * 0.12)))
+            return ls
+
+        layers = _build_layers(orig_lines, zh_lines)
+        # 高度上限由整框共享：原文与译文加起来不能超过 max_height_ratio，
+        # 否则双语模式会各占一份预算，实际高度变成两倍。
+        while layers and (sum(l.height for l, _ in layers)
+                          + gap * (len(layers) - 1) + pad_y * 2) > cap_h:
+            if len(zh_lines) >= len(orig_lines) and len(zh_lines) > 1:
+                zh_lines = zh_lines[:-1]
+            elif len(orig_lines) > 1:
+                orig_lines = orig_lines[:-1]
+            else:
+                break
+            layers = _build_layers(orig_lines, zh_lines)
         if hist_layers:
-            # Too much history pushes the box off-screen: drop the oldest lines at a 74% height cap
-            gap_est = int(self.screen_h * 0.006)
-            cap_h = int(self.screen_h * 0.74)
+            # Too much history pushes the box off-screen: drop the oldest lines at the height cap
             while len(hist_layers) > 1:
                 est = (sum(l.height for l, _ in hist_layers)
                        + sum(l.height for l, _ in layers)
-                       + gap_est * (len(hist_layers) + len(layers)))
+                       + gap * (len(hist_layers) + len(layers)))
                 if est <= cap_h:
                     break
                 hist_layers.pop(0)
             layers = hist_layers + layers
         if not layers:
-            layers = [(_text_layer(["LANlisten"], base_zh, (255, 255, 255, 255)), 0)]
+            # Nothing to draw in the selected display mode
+            return Image.new("RGBA", (2, 2), (0, 0, 0, 0))
 
-        gap = int(self.screen_h * 0.006)
-        pad_x, pad_y = int(base_zh * 0.85), int(base_zh * 0.42)
         content_w = max(l.width for l, _ in layers)
         content_h = sum(l.height for l, _ in layers) + gap * (len(layers) - 1)
 

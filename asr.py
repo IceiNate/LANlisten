@@ -8,6 +8,7 @@ Key points:
 """
 from __future__ import annotations
 
+import difflib
 import re
 import time
 
@@ -36,6 +37,13 @@ HALLUC = [
     "Please subscribe",
     "시청해주셔서 감사",
     "구독과 좋아요",
+    # Punctuation-prompt echoes: large-v3 feeds initial_prompt back on music/silence
+    "字幕由",
+    "字幕提供",
+    "这是中文字幕",
+    "這是中文字幕",
+    "请加标点",
+    "請加標點",
     "請不吝點贊",
     "明镜与点点",
 ]
@@ -62,14 +70,43 @@ def _norm(s: str) -> str:
     return s
 
 
+def _core(s: str) -> str:
+    return re.sub(r"[\s\W_]+", "", s or "", flags=re.UNICODE)
+
+
+def _lang_key(lang: str) -> str:
+    return (lang or "").replace("_", "-").split("-")[0].strip().lower()
+
+
+def is_prompt_echo(text: str, lang: str) -> bool:
+    """Detect whisper echoing its own initial_prompt.
+
+    On music/silence large-v3 tends to emit the prompt itself ("这是中文字幕，请加标点。")
+    or a variant ("中文字幕由…提供"), which downstream translation turns into a
+    plausible-looking credit line. Anything close to the prompt is not speech.
+    """
+    prompt = PUNCT_PROMPT.get(_lang_key(lang))
+    if not prompt:
+        return False
+    core = _core(text)
+    want = _core(prompt)
+    if len(core) < 4:
+        return False
+    if core in want or want in core:
+        return True
+    return difflib.SequenceMatcher(None, core, want).ratio() >= 0.55
+
+
 def is_halluc(text: str, lang: str) -> bool:
     t = _norm(text)
     if not t:
         return True
+    if is_prompt_echo(t, lang):
+        return True
     for h in HALLUC:
         if h in t:
             return True
-    core = re.sub(r"[\s\W_]+", "", t, flags=re.UNICODE)
+    core = _core(t)
     if len(core) <= 1:
         return True
     # Pathological repetition of a single character/word

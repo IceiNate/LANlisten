@@ -85,9 +85,13 @@ class LiveView:
         body: list[str] = []
         for t, lang, src, dst in self.turns:
             tag = f" ({lang})" if lang else ""
-            body.append(f"**[{_hms(t)}]**{tag} {src}")
-            if dst:
-                body.append(f"> {dst}")
+            # Export mode may drop one side: source is primary, translation only a quote line
+            primary, secondary = (src, dst) if src else (dst, "")
+            if not primary:
+                continue
+            body.append(f"**[{_hms(t)}]**{tag} {primary}")
+            if secondary:
+                body.append(f"> {secondary}")
             body.append("")
         return "\n".join(head + body) + "\n"
 
@@ -96,12 +100,15 @@ class LiveView:
         rows: list[str] = []
         for t, lang, src, dst in self.turns:
             tag = f" · {esc(lang)}" if lang else ""
+            primary, secondary = (src, dst) if src else (dst, "")
+            if not primary:
+                continue
             blocks = [
                 f'<div class="turn"><div class="meta">{_hms(t)}{tag}</div>',
-                f'<p class="src">{esc(src)}</p>',
+                f'<p class="src">{esc(primary)}</p>',
             ]
-            if dst:
-                blocks.append(f'<p class="dst">{esc(dst)}</p>')
+            if secondary:
+                blocks.append(f'<p class="dst">{esc(secondary)}</p>')
             blocks.append("</div>")
             rows.append("".join(blocks))
         if not rows:

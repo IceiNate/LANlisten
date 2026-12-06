@@ -17,6 +17,7 @@ SUB = "#8B93A1"
 ACC = "#4C9AFF"
 
 LANGS = [("自动识别", "auto"), ("日语", "ja"), ("英语", "en"), ("韩语", "ko"), ("中文", "zh")]
+EXPORTS = [("跟随显示内容", "auto"), ("原文 + 译文", "both"), ("仅原文", "orig"), ("仅译文", "trans")]
 
 
 class Panel:
@@ -80,7 +81,7 @@ class Panel:
         except Exception:  # noqa: BLE001
             pass
 
-        W, H = 380, 480
+        W, H = 380, 700
         sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
         self.win.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(40, (sh - H) // 3)}")
 
@@ -106,14 +107,31 @@ class Panel:
 
         self.scale_font = self._slider(wrap, "字号", 0.6, 2.4, 0.05, self._on_font)
         self.scale_opacity = self._slider(wrap, "背景", 0, 100, 1, self._on_opacity)
+        self.scale_lines = self._slider(wrap, "行数", 1, 12, 1, self._on_lines)
         self.scale_width = self._slider(wrap, "宽度", 40, 100, 1, self._on_width)
+        self.scale_height = self._slider(wrap, "高度", 30, 90, 1, self._on_height)
 
-        self.orig_var = tk.BooleanVar(value=True)
-        cb = tk.Checkbutton(wrap, text="显示原文（双语对照）", variable=self.orig_var,
-                            command=self._on_orig, bg=BG, fg=FG, selectcolor=CARD,
-                            activebackground=BG, activeforeground=FG,
-                            font=("Microsoft YaHei UI", 9), anchor="w")
-        cb.pack(fill="x", pady=(6, 12))
+        row = tk.Frame(wrap, bg=BG)
+        row.pack(fill="x", pady=(6, 12))
+        tk.Label(row, text="显示内容", bg=BG, fg=FG, width=9, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.mode_var = tk.StringVar(value="both")
+        for text, val in (("原文 + 译文", "both"), ("仅原文", "orig"), ("仅译文", "trans")):
+            tk.Radiobutton(row, text=text, value=val, variable=self.mode_var,
+                           command=self._on_mode, bg=BG, fg=FG, selectcolor=CARD,
+                           activebackground=BG, activeforeground=FG,
+                           font=("Microsoft YaHei UI", 9), anchor="w").pack(side="left")
+
+        # What gets written to transcript.txt / .srt / live.html ("auto" follows the mode above)
+        row = tk.Frame(wrap, bg=BG)
+        row.pack(fill="x", pady=(0, 12))
+        tk.Label(row, text="导出内容", bg=BG, fg=FG, width=9, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.exp_var = tk.StringVar(value=EXPORTS[0][0])
+        self.cmb_exp = ttk.Combobox(row, textvariable=self.exp_var, state="readonly",
+                                    values=[n for n, _ in EXPORTS], width=18)
+        self.cmb_exp.pack(side="left")
+        self.cmb_exp.bind("<<ComboboxSelected>>", self._on_export)
 
         # Adjust mode
         self.btn_adjust = tk.Button(wrap, text="调整字幕框位置", command=self._toggle_adjust,
@@ -189,8 +207,22 @@ class Panel:
         self.scale_width._val_label.config(text=f"{i}%")
         self._emit(width_ratio=i / 100.0)
 
-    def _on_orig(self):
-        self._emit(show_original=bool(self.orig_var.get()))
+    def _on_height(self, v):
+        i = int(float(v))
+        self.scale_height._val_label.config(text=f"{i}%")
+        self._emit(max_height_ratio=i / 100.0)
+
+    def _on_lines(self, v):
+        i = int(round(float(v)))
+        self.scale_lines._val_label.config(text=f"{i} 行")
+        self._emit(max_lines=i)
+
+    def _on_mode(self):
+        self._emit(subtitle_mode=str(self.mode_var.get()))
+
+    def _on_export(self, _e=None):
+        code = dict(EXPORTS).get(self.exp_var.get(), "auto")
+        self._emit(export_mode=code)
 
     def _toggle_adjust(self):
         try:
@@ -199,13 +231,15 @@ class Panel:
             pass
 
     def _reset(self):
+        defaults = {"font_scale": 1.0, "bg_opacity": 0.58,
+                    "width_ratio": 0.80, "max_height_ratio": 0.72,
+                    "max_lines": 2, "subtitle_mode": "both", "export_mode": "auto",
+                    "show_original": True,
+                    "lang": "auto", "anchor_x": 0.5, "anchor_y": 0.915}
         self._loading = True
-        self._set_widgets({"font_scale": 1.0, "bg_opacity": 0.58,
-                           "width_ratio": 0.80, "show_original": True,
-                           "lang": "auto", "anchor_x": 0.5, "anchor_y": 0.915})
+        self._set_widgets(defaults)
         self._loading = False
-        self._emit(font_scale=1.0, bg_opacity=0.58, width_ratio=0.80,
-                   show_original=True, lang="auto", anchor_x=0.5, anchor_y=0.915)
+        self._emit(**defaults)
 
     def _hide(self):
         try:
@@ -240,8 +274,23 @@ class Panel:
             i = int(round(float(cfg["width_ratio"]) * 100))
             self.scale_width.set(i)
             self.scale_width._val_label.config(text=f"{i}%")
-        if "show_original" in cfg:
-            self.orig_var.set(bool(cfg["show_original"]))
+        if "max_height_ratio" in cfg:
+            i = int(round(float(cfg["max_height_ratio"]) * 100))
+            self.scale_height.set(i)
+            self.scale_height._val_label.config(text=f"{i}%")
+        if "max_lines" in cfg:
+            n = max(1, min(12, int(cfg.get("max_lines") or 2)))
+            self.scale_lines.set(n)
+            self.scale_lines._val_label.config(text=f"{n} 行")
+        if "subtitle_mode" in cfg:
+            m = str(cfg.get("subtitle_mode") or "both")
+            self.mode_var.set(m if m in ("both", "orig", "trans") else "both")
+        elif "show_original" in cfg:
+            self.mode_var.set("both" if cfg.get("show_original", True) else "trans")
+        if "export_mode" in cfg:
+            code = str(cfg.get("export_mode") or "auto")
+            name = {v: k for k, v in EXPORTS}.get(code, EXPORTS[0][0])
+            self.exp_var.set(name)
 
     def _poll(self):
         try:

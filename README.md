@@ -21,7 +21,8 @@ speaker output ──WASAPI loopback──> Silero VAD ──> per-language ASR 
 - **Low latency** — measured end-to-end **0.44–0.65 s** on a 16 GB laptop GPU (VAD 0.2 s + ASR 0.03–0.3 s + translation 0.2–0.35 s).
 - **Five languages** — Japanese, English, Korean, Chinese, Cantonese. Auto-detected, or lock one manually.
 - **Per-language ASR routing** — Japanese goes to a sherpa-onnx zipformer trained on Japanese (RTF ≈ 0.015, an order of magnitude faster than Whisper), Chinese/Cantonese to SenseVoice (with punctuation and casing), English and Korean to Whisper large-v3. All local, no network.
-- **Bilingual overlay** — original on one line, translation on the next; or translation only.
+- **Bilingual overlay** — original on one line, translation on the next; switch to original-only or translation-only from the tray or the settings panel.
+- **Adjustable box** — rows (1–12), width (40–100% of the screen), max height (30–90%), font size, background and position are all configurable, and the whole box is kept on screen.
 - **Click-through** — by default the subtitle bar ignores the mouse so you can still click the video underneath.
 - **Whole sentences only** — partial hypotheses are displayed but never sent to the translator, so you spend far fewer tokens and the translation does not flicker every half second.
 - **Stable prefix** — text already on screen is never rewritten by the next hypothesis. Bright = confirmed, grey = still being heard.
@@ -103,14 +104,18 @@ for the CUDA DLLs.
 ```powershell
 python LANlisten.py                 # listen to the whole system
 python LANlisten.py --lang ja       # lock the source language
-python LANlisten.py --no-orig       # show Chinese only
+python LANlisten.py --no-orig       # translation only (subtitle_mode=trans)
+python LANlisten.py --orig-only     # original text only (subtitle_mode=orig)
+python LANlisten.py --max-lines 6   # up to 6 wrapped lines per block (1-12)
+python LANlisten.py --export orig   # archive source text only (auto/both/orig/trans)
 python LANlisten.py --process PotPlayerMini64.exe   # one app only
 python LANlisten.py --file sample.wav               # test with a file
 python LANlisten.py --list          # list loopback devices
 ```
 
 Drag the bar to move it, scroll on it to resize, right-click it to lock the position.
-The tray icon has the rest: show/hide original text, history lines, and open the settings panel.
+The tray icon has the rest: display mode (original + translation / original only / translation only), history
+lines, and the settings panel (display mode, export content, rows, width, max height).
 
 ### Configuration
 
@@ -129,10 +134,31 @@ Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable fro
 | `capture_mode` | `system` | `system` or `process` |
 | `target_process` | `""` | exe name or PID when `capture_mode` is `process` |
 | `silence_ms` | `200` | silence that ends a sentence |
-| `max_lines` | `2` | rows per line, 1–12 |
+| `subtitle_mode` | `both` | `both`, `orig` (original only), `trans` (translation only) |
+| `export_mode` | `auto` | what gets written to txt/md/html/srt/vtt: `auto` follows `subtitle_mode`, or force `both` / `orig` / `trans`. Display is unaffected |
+| `max_lines` | `2` | max wrapped lines per block, 1–12 |
+| `max_height_ratio` | `0.72` | whole-box height cap as a fraction of screen height, 0.30–0.95 |
 | `history_count` | `3` | fading history lines, 0 disables |
+| `show_original` | `true` | legacy alias for `subtitle_mode`, kept in sync on save |
 | `save_transcript` / `save_subtitle_file` | `true` | write txt / srt+vtt |
 | `ask_keep_transcript` | `true` | ask on exit whether to keep this session's files |
+
+### Source-only mode (no translation at all)
+
+With **display mode = original only**, the app never calls the translator: no Ollama request, no
+VRAM for the 9B model, no added latency — end to end is just `VAD + ASR`. Exported
+`transcript.txt/.md/.html` and `subtitle.srt/.vtt` then contain the source text only, with no
+blank lines or empty translation cues.
+
+If instead you want *bilingual on screen but source-only on disk*, keep the display mode on
+`both` and set **export content** to `orig`:
+
+| Display | Export | Result |
+|---|---|---|
+| both | auto (default) | bilingual overlay, bilingual archive |
+| orig | auto (default) | source-only overlay, source-only archive, **translator never runs** |
+| both | orig | bilingual overlay, source-only archive |
+| both | trans | bilingual overlay, translation-only archive |
 
 ### Subtitle files
 

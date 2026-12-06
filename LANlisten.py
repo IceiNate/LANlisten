@@ -40,7 +40,7 @@ import config as C
 from asr_router import AsrRouter
 from capture import LoopbackCapture, list_loopback_devices
 from mt import Ctx, LocalTranslator, clean_out, is_junk, load_token, make_translator
-from overlay import SubtitleOverlay
+from overlay import SubtitleOverlay, display_mode
 from liveview import LiveView
 from vadseg import SileroSegmenter
 
@@ -297,6 +297,12 @@ class Pipeline:
         self._last_out = ""; self._last_src = ""
 
     def apply_settings(self, patch: dict):
+        # Older callers only send show_original; fold it into the display mode
+        if "subtitle_mode" not in patch and "show_original" in patch:
+            patch = dict(patch)
+            patch["subtitle_mode"] = "both" if patch["show_original"] else "trans"
+        if "export_mode" in patch:
+            patch = dict(patch, export_mode=C.normalize_export(patch["export_mode"]))
         if "lang" in patch:
             new = patch["lang"]
             self.cfg["lang"] = new
@@ -309,10 +315,12 @@ class Pipeline:
                 self._utt_last_hyp = ""
                 self._last_out = ""; self._last_src = ""
                 print(f"[ui] 识别语言 → {new}", flush=True)
-        for k in ("font_scale", "bg_opacity", "width_ratio", "show_original",
-                  "anchor_x", "anchor_y", "idle_clear_s"):
+        for k in ("font_scale", "bg_opacity", "width_ratio", "max_height_ratio",
+                  "max_lines", "history_count", "show_original", "subtitle_mode",
+                  "export_mode", "anchor_x", "anchor_y", "idle_clear_s"):
             if k in patch and patch[k] is not None:
                 self.cfg[k] = patch[k]
+        self.cfg["show_original"] = self.cfg.get("subtitle_mode", "both") in ("both", "orig")
         self.overlay.apply_cfg()
 
     def _submit(self, kind, audio):
@@ -351,6 +359,9 @@ class Pipeline:
         if not text or is_junk(text):
             return
 
+        # "orig" never draws or saves a translation, so don't pay for the MT model at all
+        orig_only = display_mode(self.cfg) == "orig"
+
         if kind == "partial":
             if text == self.last_partial_src or text == self.last_final_src:
                 return
@@ -366,11 +377,12 @@ class Pipeline:
             self._utt_last_hyp = text
             self.last_partial_src = text
             # With history subtitles on, the previous translation is already dimmed above, so don't reserve a placeholder here
-            placeholder = "" if int(self.cfg.get("history_count") or 0) > 0 else self._last_out
+            placeholder = ("" if orig_only or int(self.cfg.get("history_count") or 0) > 0
+                           else self._last_out)
             self.overlay.set_subtitle(text, placeholder, provisional=True,
                                       committed_len=len(self._utt_committed))
             # Don't translate mid-sentence: saves tokens, keeps the translation stable, no latency cost
-            if not self.cfg.get("translate_partial", False):
+            if orig_only or not self.cfg.get("translate_partial", False):
                 return
         else:
             if text == self.last_final_src:
@@ -384,6 +396,10 @@ class Pipeline:
 
         lang = res.get("lang") or self.cfg.get("lang") or "en"
         dur = (len(audio) / 16000.0) if kind == "final" else 0.0
+        if orig_only:
+            # Source-only mode: show and save straight away, no translation request
+            self._emit_final(text, "", lang, t_recv, res["ms"], 0.0, dur)
+            return
         self.mt_loop.call_soon_threadsafe(
             self._mt_enqueue, (kind, text, lang, t_recv, res["ms"], dur)
         )
@@ -454,18 +470,23 @@ class Pipeline:
             self.overlay.set_subtitle(text, out, provisional=True)
 
     def _emit_final(self, text, out, lang, t_recv, asr_ms, mt_ms, dur=0.0):
-        self.ctx.push(text, out)
+        if out and self.ctx:
+            self.ctx.push(text, out)
         # What goes into history is the previous sentence; the current one stays highlighted so it doesn't show twice
-        if self._last_out:
+        if self._last_src:
             self.overlay.push_history(self._last_src, self._last_out)
         self._last_src = text
         self._last_out = out
         e2e = (time.perf_counter() - t_recv) * 1000 + self.silence_ms
         self.stats["e2e"].append(e2e)
-        self.stats["mt"].append(mt_ms)
-        print(f"[{self.stats['seg']:03d}] ({lang}) {text}   =>   {out}"
-              f"   [总 {e2e/1000:.2f}s = 切句 0.3 + ASR {asr_ms/1000:.2f} + 译 {mt_ms/1000:.2f}]",
-              flush=True)
+        if out:
+            self.stats["mt"].append(mt_ms)
+        arrow = f"   =>   {out}" if out else ""
+        cost = f"切句 0.3 + ASR {asr_ms/1000:.2f}"
+        if out:
+            cost += f" + 译 {mt_ms/1000:.2f}"
+        print(f"[{self.stats['seg']:03d}] ({lang}) {text}{arrow}"
+              f"   [总 {e2e/1000:.2f}s = {cost}]", flush=True)
         self.overlay.set_subtitle(text, out, provisional=False)
         self._save_transcript(lang, text, out)
         self._save_cues(lang, text, out, t_recv, dur)
@@ -486,18 +507,23 @@ class Pipeline:
         return self.session_dir
 
     def _save_transcript(self, lang: str, src: str, dst: str):
-        """Append the pair to transcript.txt and refresh the Markdown / HTML views."""
+        """Append to transcript.txt and refresh the Markdown / HTML views (follows export_mode)."""
         if not self.cfg.get("save_transcript", True):
+            return
+        mode = C.resolve_export(self.cfg)
+        text = (src or "") if mode in ("both", "orig") else ""
+        trans = (dst or "") if mode in ("both", "trans") else ""
+        if not text and not trans:
             return
         t = time.time()
         try:
             p = self._session_dir() / "transcript.txt"
             with open(p, "a", encoding="utf-8", buffering=1) as f:
-                f.write(f"[{time.strftime('%H:%M:%S')}] ({lang}) {src}\n")
-                if dst:
-                    f.write(f"                        {dst}\n")
+                f.write(f"[{time.strftime('%H:%M:%S')}] ({lang}) {text or trans}\n")
+                if text and trans:
+                    f.write(f"                        {trans}\n")
             if self.live is not None:
-                self.live.add(lang, src, dst, t)
+                self.live.add(lang, text, trans, t)
                 self.live.write()
         except Exception as e:  # noqa: BLE001
             print(f"[transcript] 写入失败: {e}", flush=True)
@@ -519,11 +545,13 @@ class Pipeline:
             self._cue_i += 1
             self._prev_end = end
 
-            body = (dst or "").strip()
-            if not body:
-                body = src
-            else:
-                body = f"{body}\n{src}"
+            mode = C.resolve_export(self.cfg)
+            parts = []
+            if mode in ("both", "trans") and (dst or "").strip():
+                parts.append(dst.strip())
+            if mode in ("both", "orig") and (src or "").strip():
+                parts.append(src.strip())
+            body = "\n".join(parts) or (src or "").strip() or (dst or "").strip()
 
             with open(sp, "a", encoding="utf-8", buffering=1) as f:
                 f.write(f"{self._cue_i}\n{_fmt_ts(start)} --> {_fmt_ts(end)}\n{body}\n\n")
@@ -561,7 +589,8 @@ class Pipeline:
                 await self.translator.__aenter__()
                 asyncio.ensure_future(self._mt_consumer())
                 self.mt_ready.set()
-                if hasattr(self.translator, "warm"):
+                # Source-only mode never asks for a translation, so don't spend 8 s of VRAM on the warmup
+                if hasattr(self.translator, "warm") and display_mode(self.cfg) != "orig":
                     asyncio.ensure_future(self._warm_local())
                 while not self._stop.is_set():
                     await asyncio.sleep(0.2)
@@ -723,18 +752,23 @@ class App:
             return
         self.overlay.toggle_adjust_mode()
 
-    def toggle_orig(self):
-        v = not bool(self.cfg.get("show_original", True))
-        self.cfg["show_original"] = v
+    def set_mode(self, mode: str):
+        """Display mode: "both" (source + translation), "orig" (source only), "trans"."""
+        mode = mode if mode in ("both", "orig", "trans") else "both"
+        self.cfg["subtitle_mode"] = mode
+        self.cfg["show_original"] = mode in ("both", "orig")
         if self.pipeline:
-            self.pipeline.apply_settings({"show_original": v})
+            self.pipeline.apply_settings({"subtitle_mode": mode})
         elif self.overlay:
-            self.overlay.apply_cfg()
+            self.overlay.apply_cfg({"subtitle_mode": mode})
         if self.tray:
-            self.tray.set_show_orig(v)
+            self.tray.set_mode(mode)
         if self.panel:
             self.panel.sync(self.cfg)
         self.save_soon()
+
+    def toggle_orig(self):
+        self.set_mode("trans" if self.cfg.get("show_original", True) else "both")
 
     def toggle_hist(self):
         """History subtitles: when on, use the configured line count (default 3); 0 when off."""
@@ -753,12 +787,21 @@ class App:
         self.save_soon()
 
     def on_settings(self, patch: dict):
+        if "export_mode" in patch:
+            patch = dict(patch, export_mode=C.normalize_export(patch["export_mode"]))
+        if "subtitle_mode" in patch:
+            mode = str(patch["subtitle_mode"])
+            mode = mode if mode in ("both", "orig", "trans") else "both"
+            patch = dict(patch, subtitle_mode=mode,
+                         show_original=mode in ("both", "orig"))
         if self.pipeline:
             self.pipeline.apply_settings(patch)
         elif self.overlay:
             self.overlay.cfg.update(patch)
             self.overlay.apply_cfg()
-        if "show_original" in patch and self.tray:
+        if "subtitle_mode" in patch and self.tray:
+            self.tray.set_mode(str(patch["subtitle_mode"]))
+        elif "show_original" in patch and self.tray:
             self.tray.set_show_orig(bool(patch["show_original"]))
         self.save_soon()
 
@@ -785,6 +828,7 @@ class App:
             on_adjust=self.toggle_adjust,
             on_orig=self.toggle_orig,
             on_hist=self.toggle_hist,
+            on_mode=self.set_mode,
             on_settings=lambda: self.panel and self.panel.open(),
             on_open_log=self.open_log,
             on_open_dir=self.open_data_dir,
@@ -792,7 +836,9 @@ class App:
             on_live=self.open_live_text,
             state="boot",
         )
-        self.tray.show_orig = bool(self.cfg.get("show_original", True))
+        mode = str(self.cfg.get("subtitle_mode") or "both")
+        self.tray.mode = mode if mode in ("both", "orig", "trans") else "both"
+        self.tray.show_orig = self.tray.mode in ("both", "orig")
         self.tray.start()
 
         try:
@@ -937,7 +983,12 @@ class App:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog=APP, add_help=True)
     ap.add_argument("--lang", default=None, choices=["ja", "en", "ko", "zh", "auto"])
-    ap.add_argument("--no-orig", action="store_true", help="只显示中文")
+    ap.add_argument("--no-orig", action="store_true", help="只显示译文（不显示原文）")
+    ap.add_argument("--orig-only", action="store_true", help="只显示原文（不显示译文）")
+    ap.add_argument("--max-lines", type=int, default=None,
+                    help="原文/译文各自最多几行（1~12）")
+    ap.add_argument("--export", default=None, choices=["auto", "both", "orig", "trans"],
+                    help="导出内容：auto=跟随显示模式，否则强制原文+译文/仅原文/仅译文")
     ap.add_argument("--list", action="store_true", help="列出可采集的回环设备")
     ap.add_argument("--device", default=None)
     ap.add_argument("--process", default=None, help="只抓这个进程的声音（exe 名或 pid）")
@@ -968,7 +1019,14 @@ def main(argv=None) -> int:
     if args.lang is not None:
         cfg["lang"] = args.lang
     if args.no_orig:
-        cfg["show_original"] = False
+        cfg["subtitle_mode"] = "trans"
+    if args.orig_only:
+        cfg["subtitle_mode"] = "orig"
+    if args.max_lines:
+        cfg["max_lines"] = max(1, min(12, args.max_lines))
+    if args.export:
+        cfg["export_mode"] = C.normalize_export(args.export)
+    cfg["show_original"] = cfg.get("subtitle_mode", "both") in ("both", "orig")
     if args.device:
         cfg["device"] = args.device
     if args.process:

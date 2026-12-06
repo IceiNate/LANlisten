@@ -1,8 +1,9 @@
 """LANlisten system tray.
 
 Icon color is the state: green = listening, yellow = paused, red = error,
-gray = starting / stopped. The "Adjust subtitle box" and "Show original"
-menu entries are checkable items.
+gray = starting / stopped. The "Adjust subtitle box" entry is checkable, and
+"Display content" is a radio group (source + translation / source only /
+translation only).
 """
 from __future__ import annotations
 
@@ -40,6 +41,8 @@ STATE_TEXT = {
     "boot": "启动中",
 }
 
+MODE_TEXT = {"both": "原文 + 译文", "orig": "仅原文", "trans": "仅译文"}
+
 
 def make_icon(state: str, size: int = 64) -> Image.Image:
     color = COLORS.get(state, COLORS["boot"])
@@ -69,7 +72,7 @@ def make_icon(state: str, size: int = 64) -> Image.Image:
 class Tray:
     def __init__(self, on_toggle, on_clear, on_quit, on_adjust, on_orig,
                  on_settings, on_open_log, on_open_dir, state="boot", on_hist=None,
-                 on_transcripts=None, on_live=None):
+                 on_transcripts=None, on_live=None, on_mode=None):
         self.on_hist = on_hist or (lambda: None)
         self.on_transcripts = on_transcripts or (lambda: None)
         self.on_live = on_live or (lambda: None)
@@ -79,6 +82,7 @@ class Tray:
         self.on_quit = on_quit
         self.on_adjust = on_adjust
         self.on_orig = on_orig
+        self.on_mode = on_mode or (lambda mode: None)
         self.on_settings = on_settings
         self.on_open_log = on_open_log
         self.on_open_dir = on_open_dir
@@ -87,6 +91,7 @@ class Tray:
         self.paused = False
         self.count = 0
         self.adjust = False
+        self.mode = "both"
         self.show_orig = True
         self._started = threading.Event()
         self.icon = pystray.Icon(APP, make_icon(state), self._title(),
@@ -109,8 +114,14 @@ class Tray:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("调整字幕框", lambda i, it: self.on_adjust(),
                              checked=lambda i: self.adjust),
-            pystray.MenuItem("显示原文", lambda i, it: self.on_orig(),
-                             checked=lambda i: self.show_orig),
+            pystray.MenuItem("显示内容", pystray.Menu(
+                pystray.MenuItem("原文 + 译文", lambda i, it: self._choose_mode("both"),
+                                 checked=lambda i: self.mode == "both", radio=True),
+                pystray.MenuItem("仅原文", lambda i, it: self._choose_mode("orig"),
+                                 checked=lambda i: self.mode == "orig", radio=True),
+                pystray.MenuItem("仅译文", lambda i, it: self._choose_mode("trans"),
+                                 checked=lambda i: self.mode == "trans", radio=True),
+            )),
             pystray.MenuItem("保留历史字幕", lambda i, it: self.on_hist(),
                              checked=lambda i: self.hist),
             pystray.MenuItem("设置…", lambda i, it: self.on_settings()),
@@ -154,8 +165,23 @@ class Tray:
         except Exception:  # noqa: BLE001
             pass
 
+    def _choose_mode(self, mode: str):
+        try:
+            self.on_mode(mode)
+        except Exception:  # noqa: BLE001
+            pass
+        self.set_mode(mode)
+
+    def set_mode(self, mode: str):
+        self.mode = mode if mode in MODE_TEXT else "both"
+        self.show_orig = self.mode in ("both", "orig")
+        try:
+            self.icon.update_menu()
+        except Exception:  # noqa: BLE001
+            pass
+
     def set_show_orig(self, on: bool):
-        self.show_orig = bool(on)
+        self.set_mode("both" if on else "trans")
 
     def set_hist(self, on: bool):
         self.hist = bool(on)

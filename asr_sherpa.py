@@ -51,7 +51,10 @@ class SherpaAsr:
         elif kind == "sensevoice":
             self.dir = _find_dir("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17")
         if self.dir is None:
-            raise FileNotFoundError(f"找不到 sherpa 模型目录: {kind}")
+            searched = "; ".join(str(d) for d in C.model_search_dirs())
+            raise FileNotFoundError(
+                f"找不到 sherpa 模型目录: {kind}（已搜索: {searched}）"
+            )
 
     # ---------------- Loading ----------------
     def _build(self):

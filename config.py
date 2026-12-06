@@ -22,6 +22,12 @@ DEFAULTS = {
     "font_scale": 1.0,
     "bg_opacity": 0.58,
     "width_ratio": 0.80,
+    # Height ceiling of the subtitle box as a fraction of the screen height (0.30~0.95)
+    "max_height_ratio": 0.72,
+    # What the overlay draws: "both" = source + translation, "orig" = source only,
+    # "trans" = translation only. `show_original` mirrors it for older builds.
+    "subtitle_mode": "both",
+    # Legacy boolean; derived from subtitle_mode when loading and saving
     "show_original": True,
     # Recognition
     "lang": "auto",
@@ -36,6 +42,10 @@ DEFAULTS = {
     "save_subtitle_file": True,
     # Also write a .srt file (loadable in players)
     "save_srt": True,
+    # What goes into transcript.txt / subtitle.srt / live.html:
+    # "auto" follows subtitle_mode (pick 仅原文 and the files hold only the source),
+    # or force "both" / "orig" / "trans".
+    "export_mode": "auto",
     # End-of-speech silence threshold: lower = subtitles appear sooner, but sentences split more easily
     "silence_ms": 200,
     "capture_mode": "system",
@@ -72,6 +82,9 @@ DEFAULTS = {
     "cloud_token_env": "LANLISTEN_API_KEY",
 }
 
+MODES = ("both", "orig", "trans")
+EXPORT_MODES = ("auto", "both", "orig", "trans")
+
 
 def app_dir() -> Path:
     """Directory containing the exe (or the source files)."""
@@ -98,26 +111,62 @@ def log_path() -> Path:
     return data_dir() / "LANlisten.log"
 
 
+def normalize_mode(mode, show_original=True) -> str:
+    """Validate subtitle_mode, migrating the old `show_original` boolean when absent."""
+    m = str(mode or "").strip().lower()
+    if m in MODES:
+        return m
+    return "both" if show_original else "trans"
+
+
+def normalize_export(mode) -> str:
+    """Validate export_mode ("auto" = follow the display mode)."""
+    m = str(mode or "").strip().lower()
+    return m if m in EXPORT_MODES else "auto"
+
+
+def resolve_export(cfg: dict) -> str:
+    """Which parts of a sentence reach transcript.txt / subtitle.srt / live.html."""
+    m = normalize_export(cfg.get("export_mode"))
+    if m != "auto":
+        return m
+    sm = str(cfg.get("subtitle_mode") or "").strip().lower()
+    if sm in MODES:
+        return sm
+    return "both" if cfg.get("show_original", True) else "trans"
+
+
 def load() -> dict:
     cfg = dict(DEFAULTS)
+    raw: dict = {}
     try:
-        with open(config_path(), encoding="utf-8") as f:
-            raw = json.load(f)
-        if isinstance(raw, dict):
+        with open(config_path(), encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            raw = data
             for k in DEFAULTS:
                 if k in raw:
                     cfg[k] = raw[k]
     except Exception:  # noqa: BLE001
         pass
+    # Older settings only knew show_original: false meant "translation only".
+    cfg["subtitle_mode"] = normalize_mode(raw.get("subtitle_mode"),
+                                          raw.get("show_original", True))
+    cfg["show_original"] = cfg["subtitle_mode"] in ("both", "orig")
+    cfg["export_mode"] = normalize_export(raw.get("export_mode"))
     return cfg
 
 
 def save(cfg: dict) -> None:
     try:
+        data = dict(cfg)
+        # Keep the legacy key in sync so an older exe and the JSON stay consistent
+        data["show_original"] = data.get("subtitle_mode", "both") in ("both", "orig")
+        data["export_mode"] = normalize_export(data.get("export_mode"))
         p = config_path()
         tmp = p.with_name(p.name + ".tmp")
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, p)
     except Exception:  # noqa: BLE001
         pass
@@ -151,9 +200,20 @@ def find_model_dir(cfg: dict | None = None) -> str | None:
 
 def model_search_dirs() -> list[Path]:
     """Directories searched for extra (sherpa) models."""
-    return [
-        app_dir(),
-        app_dir() / "models-asr",
-        data_dir() / "models-asr",
-        app_dir() / "dist" / "LANlisten" / "models-asr",
-    ]
+    dirs: list[Path] = [app_dir(), app_dir() / "models-asr", data_dir() / "models-asr"]
+    # PyInstaller one-dir puts bundled datas under _internal\ (sys._MEIPASS points there);
+    # without these the packaged exe never found the models shipped in _internal\models-asr.
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.insert(0, Path(meipass))
+        dirs.insert(0, Path(meipass) / "models-asr")
+    dirs.append(app_dir() / "_internal" / "models-asr")
+    dirs.append(app_dir() / "dist" / "LANlisten" / "models-asr")
+    out: list[Path] = []
+    seen: set[str] = set()
+    for d in dirs:
+        key = str(d).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
