@@ -81,8 +81,11 @@ WhisperLiveKit's AlignAtt/LocalAgreement work — that is the honest gap.
 
 ### Source only
 
-There are no prebuilt binaries and no releases. A working install is ~5.4 GB once the models are in
-place, which does not fit GitHub's release limits.
+There are no prebuilt binaries and no releases — the repository is source only, on purpose. Two
+reasons: a working install is ~5.4 GB once the models are in place (whisper large-v3 alone is
+2.9 GB and barely compressible, so it would not fit GitHub's release limits either), and the model
+licences are not uniform — see `THIRD_PARTY_NOTICES.md`. Weights are fetched by
+`download_models.py`, never bundled here.
 
 ```powershell
 git clone https://github.com/IceiNate/LANlisten.git

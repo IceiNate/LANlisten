@@ -63,8 +63,10 @@
 
 ## 安装
 
-**只发源码，不发预编译包。** 装好模型后整个目录约 5.4 GB（其中 whisper 模型 2.9 GB 且几乎不可压缩），
-超出 GitHub Release 的单文件上限，所以没有 Release 资产——自己跑两条命令就行：
+**只发源码，不发预编译包。** 仓库里没有 Release 资产，原因有两条：装好模型后整个目录约 5.4 GB
+（whisper large-v3 一个就 2.9 GB、几乎不可压缩），超出 GitHub Release 的限制；更要紧的是几个模型的
+许可各不相同（见 `THIRD_PARTY_NOTICES.md`），随包分发权重不是这个仓库该做的事。模型交给
+`download_models.py` 去下——自己跑两条命令就行：
 
 ```powershell
 git clone https://github.com/IceiNate/LANlisten.git
@@ -448,7 +450,7 @@ sherpa 的轻量模型（日语 zipformer ~70 MB、SenseVoice ~240 MB）由 `LAN
 `_internal\models-asr\`，运行时按下面的顺序找 `<模型目录名>`：
 
 1. `_internal\models-asr\`（打包版自带；PyInstaller 6 把 data 放这里）
-2. `LANlisten.exe` 同级的 `models-asr\`（手动放，或发布包直接带上）
+2. `LANlisten.exe` 同级的 `models-asr\`（手动放，或自己打包时一起塞进去）
 3. `%APPDATA%\LANlisten\models-asr\`
 4. 源码运行时的仓库根 `models-asr\`
 
