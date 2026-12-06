@@ -37,7 +37,7 @@ DEFAULTS = {
     "idle_clear_s": 7.0,
     # Translate whole sentences only: partials show the source text, saving tokens and keeping translations stable
     "translate_partial": False,
-    # Write each sentence to %APPDATA%\LANlisten\transcripts\YYYY-MM-DD.txt
+    # Each run writes %APPDATA%\LANlisten\transcripts\<date>_<time>\ (see _session_dir)
     "save_transcript": True,
     "save_subtitle_file": True,
     # Also write a .srt file (loadable in players)

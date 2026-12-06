@@ -452,6 +452,12 @@ This is a subtitle and translation tool. It ships no content, no links, no scrap
 - The optional cloud backend sends recognized text to whichever endpoint *you* configure. The default local backend sends nothing anywhere.
 - Nothing here is designed to defeat copy protection or redistribute copyrighted works.
 
+`mic_mode` can record the microphone alongside system audio, which means it can
+capture other participants in a call. Whether you may do that depends on your
+jurisdiction and, separately, on the terms of whatever you are capturing.
+[PRIVACY.md](PRIVACY.md) sets out exactly what is captured, what is written to
+disk, and what can leave the machine.
+
 Provided under the MIT license, without warranty of any kind.
 
 ## License
