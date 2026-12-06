@@ -111,6 +111,8 @@ python LANlisten.py --export orig   # archive source text only (auto/both/orig/t
 python LANlisten.py --process PotPlayerMini64.exe   # one app only
 python LANlisten.py --mic mix                        # system audio + microphone together
 python LANlisten.py --mic only --mic-device "Headset"  # microphone only
+python LANlisten.py --target-langs ja                 # translate into Japanese
+python LANlisten.py --target-langs zh,ja              # show two translations at once
 python LANlisten.py --file sample.wav               # test with a file
 python LANlisten.py --list          # list loopback devices
 ```
@@ -154,6 +156,7 @@ Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable fro
 | `mic_mode` | `off` | microphone: `off` system audio only / `mix` system audio + mic summed / `only` mic only |
 | `mic_device` | `""` | name fragment or device id; empty = system default microphone |
 | `mic_gain` | `1.0` | microphone gain applied before mixing; raise it if your voice sits too low |
+| `target_langs` | `[]` | translation languages; empty = Simplified Chinese, one entry switches the target, two entries show **both at once** |
 | `normalize_numbers` | `true` | write numbers as digits in zh/ja: `三千五百` → `3500`, `百分之三十` → `30%` |
 | `ja_punctuate` | `true` | add `、` and `。` to Japanese output that arrives without punctuation |
 | `hotword_fuzzy` | `true` | repair near-miss readings of hotwords by similarity, keeping trailing particles |
@@ -289,6 +292,31 @@ If instead you want *bilingual on screen but source-only on disk*, keep the disp
 | orig | auto (default) | source-only overlay, source-only archive, **translator never runs** |
 | both | orig | bilingual overlay, source-only archive |
 | both | trans | bilingual overlay, translation-only archive |
+
+### Two translations at once
+
+Translations default to Simplified Chinese. Give `target_langs` two languages and both are
+shown on screen:
+
+```json
+{ "target_langs": ["zh", "ja"] }
+```
+
+```bat
+LANlisten.exe --target-langs zh,ja
+```
+
+- **One request, two languages.** The subtitle is not translated twice: the prompt asks for one
+  `zh:` / `ja:` line each and the reply is split on those labels, so the cost is the extra few
+  dozen tokens for the second line, not a second round trip.
+- Each language keeps **its own line** in the overlay (`max_lines` is the combined budget). When
+  text overflows, languages are truncated individually, so Chinese can never push Japanese off
+  the screen entirely.
+- Parsing is **lenient**: an unlabelled two-line reply is read positionally, and a reply that
+  contains only one language degrades to that one language instead of concatenating mismatched
+  text.
+- Archives, SRT/VTT, `live.html` and the OBS source all carry both lines.
+- Two languages maximum; extra entries are logged and ignored.
 
 ### Microphone + system audio
 

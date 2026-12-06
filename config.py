@@ -97,6 +97,7 @@ DEFAULTS = {
     # --- microphone ---------------------------------------------------------
     # "off" = system sound only, "mix" = system sound + mic summed, "only" = mic only.
     # Mixing is soft-limited in capture._MixBus so a loud stream cannot clip your voice out.
+    "target_langs": [],        # [] = 简体中文；["zh","ja"] = 同时显示两种译文
     "mic_mode": "off",
     # Name fragment or device id of the microphone; empty = system default
     "mic_device": "",

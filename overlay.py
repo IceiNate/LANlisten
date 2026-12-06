@@ -219,6 +219,13 @@ def _fade(img: Image.Image, f: float) -> Image.Image:
 def _wrap(text: str, px: int, max_w: float) -> list[str]:
     if not text:
         return []
+    if "\n" in text:
+        # Explicit paragraphs: multi-language captions put one language per line and
+        # each must wrap on its own, never reflow into the other language's text.
+        out: list[str] = []
+        for part in text.split("\n"):
+            out.extend(_wrap(part, px, max_w))
+        return out
     if _line_width(text, px) <= max_w:
         return [text]
     tokens, buf = [], ""
@@ -249,6 +256,23 @@ def _wrap(text: str, px: int, max_w: float) -> list[str]:
     if cur.strip():
         lines.append(cur.rstrip())
     return lines
+
+
+def _trans_lines(text: str, px: int, max_w: float, max_lines: int) -> list[str]:
+    """Wrap translated text, keeping one line per language when several are shown.
+
+    A single language keeps the old behaviour (the caller shrinks the font until it
+    fits). With two languages the total cap `max_lines` is split evenly, so a long
+    first translation can never push the second language off the screen entirely.
+    """
+    parts = [p for p in (text or "").split("\n") if p.strip()]
+    if len(parts) <= 1:
+        return _wrap(text, px, max_w)
+    per = max(1, max_lines // len(parts))
+    out: list[str] = []
+    for p in parts:
+        out.extend(_wrap(p, px, max_w)[:per])
+    return out
 
 
 def _text_layer(lines: list[str], px: int, color, line_gap: float = 1.22,
@@ -706,7 +730,7 @@ class SubtitleOverlay:
         if trans and want_trans:
             for shrink in (1.0, 0.92, 0.85, 0.78, 0.72):
                 zh_px = max(16, int(base_zh * shrink))
-                zh_lines = _wrap(trans, zh_px, max_w * 0.92)
+                zh_lines = _trans_lines(trans, zh_px, max_w * 0.92, max_lines)
                 if len(zh_lines) <= max_lines:
                     break
             if len(zh_lines) > max_lines:

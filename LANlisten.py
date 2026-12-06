@@ -475,6 +475,24 @@ class Pipeline:
             except Exception as e:  # noqa: BLE001
                 print(f"[asr] 异常: {e}", flush=True)
 
+    def _target_langs(self) -> list[str]:
+        """Configured translation targets, deduplicated and capped at two.
+
+        Empty means "simplified Chinese", which is what every version before this one
+        did, so an untouched settings.json keeps the old single-line behaviour.
+        """
+        raw = self.cfg.get("target_langs") or []
+        if isinstance(raw, str):
+            raw = raw.replace(",", " ").replace(";", " ").split()
+        out: list[str] = []
+        for item in raw:
+            code = str(item).strip().lower()
+            if code and code not in out:
+                out.append(code)
+        if len(out) > 2:
+            print(f"[mt] target_langs 最多显示两种译文，已忽略 {out[2:]}", flush=True)
+        return out[:2]
+
     def _handle(self, kind, audio, t_recv):
         if self.asr is None:
             return
@@ -615,7 +633,7 @@ class Pipeline:
         if DBG:
             print(f"[dbg] MT <<{text}>> lang={lang} asr={asr_ms:.0f}ms", flush=True)
         t0 = time.perf_counter()
-        out = await self.translator.translate(text, lang, self.ctx)
+        out = await self.translator.translate(text, lang, self.ctx, self._target_langs())
         mt_ms = (time.perf_counter() - t0) * 1000
         # A dict here means "this translation was made from longer/shorter text than
         # `text`": the video ran on without the audio (see _emit_tail) and the picture
@@ -1258,6 +1276,8 @@ def main(argv=None) -> int:
     ap.add_argument("--mic", default=None, choices=["off", "mix", "only"],
                     help="麦克风：off 只抓系统声音 / mix 系统声音+麦克风 / only 只听麦克风")
     ap.add_argument("--mic-device", default=None, help="麦克风名字片段或设备 id")
+    ap.add_argument("--target-langs", default=None,
+                    help="译文语言，逗号分隔；给两个就同时显示两种（如 zh,ja）")
     ap.add_argument("--model", action="append", default=None)
     ap.add_argument("--file", default=None, help="用音频文件代替系统声音（调试）")
     ap.add_argument("--speed", type=float, default=1.0)
@@ -1306,6 +1326,8 @@ def main(argv=None) -> int:
         cfg["mic_mode"] = args.mic
     if args.mic_device:
         cfg["mic_device"] = args.mic_device
+    if args.target_langs is not None:
+        cfg["target_langs"] = [p for p in args.target_langs.replace(",", " ").split() if p]
     if args.model:
         cfg["models"] = args.model
 

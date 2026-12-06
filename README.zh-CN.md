@@ -175,6 +175,26 @@ http://127.0.0.1:8765/?show=partial&lang=both
 - 不想开这个服务就把 `obs_source` 设成 `false`。
 - OBS 里建议：宽高拉满屏幕，「刷新浏览器当场景被激活时」勾上，自定义 CSS 保持默认（透明背景）。
 
+### 多语言并显
+
+默认译文只有简体中文。`target_langs` 给两个语言就同时上屏两种译文：
+
+```json
+{ "target_langs": ["zh", "ja"] }
+```
+
+```bat
+LANlisten.exe --target-langs zh,ja
+```
+
+- **一次请求出两种**：不是跑两遍翻译。提示词要求模型按 `zh:` / `ja:` 各输出一行，程序再按标签拆开，
+  所以延迟基本只增加出第二行的那几十个 token，不会翻倍。
+- 两种译文在字幕框里**各占一行**（`max_lines` 是两种合起来的总行数上限）；太长时每种语言各自截断，
+  不会出现「中文占满屏幕、日语整个消失」。
+- 解析是**宽容**的：模型没按标签输出就按行序对位；只回来一种语言就只显示那一种，绝不拼接错位的文本。
+- 存档、SRT/VTT、`live.html`、OBS 字幕源都会带上两种译文（两行）。
+- 最多两种语言；配置里写了三种会打日志并只用前两种。
+
 ### 麦克风 + 系统混音
 
 默认 `mic_mode: "off"`，只抓系统声音（和以前一样）。想让**自己的声音**也进字幕（联机解说、
@@ -364,6 +384,7 @@ LANlisten.exe --process PotPlayerMini
 | `mic_mode` | `off` | 麦克风：`off` 只抓系统声音 / `mix` 系统声音 + 麦克风混在一起 / `only` 只听麦克风 |
 | `mic_device` | `""` | 麦克风名字片段或设备 id，空 = 系统默认麦克风 |
 | `mic_gain` | `1.0` | 麦克风混入前的增益（1.0 原样），自己声音偏小就调 1.5~2.5 |
+| `target_langs` | `[]` | 译文语言列表，空 = 简体中文；给一个换目标语；给两个（如 `["zh","ja"]`）**同时显示两种译文** |
 
 #### 草稿字幕怎么滚
 
@@ -435,6 +456,8 @@ LANlisten.exe --file a.wav         :: 用音频文件代替系统声音（调试
 LANlisten.exe --process PotPlayer  :: 只抓这个进程的声音
 LANlisten.exe --mic mix            :: 系统声音 + 麦克风一起识别（off/mix/only）
 LANlisten.exe --mic-device "麦克风"  :: 指定用哪个麦克风
+LANlisten.exe --target-langs ja   :: 译文用日语（默认简体中文）
+LANlisten.exe --target-langs zh,ja :: 中英日双语并显，两种译文同时上屏
 LANlisten.exe --list               :: 列出回环设备**和**麦克风
 LANlisten.exe --reset              :: 重置配置后启动
 ```

@@ -33,6 +33,31 @@ SYSTEM = (
 )
 
 
+def system_prompt(targets: list[str] | None = None) -> str:
+    """System prompt for one or several target languages.
+
+    With two targets the model must answer with one labelled line per language, because
+    a single free-form answer cannot be split back into per-language subtitles.
+    """
+    tgt = list(targets or [])
+    if len(tgt) <= 1:
+        one = tgt[0] if tgt else ""
+        if one in ("", "zh"):
+            return SYSTEM
+        name = LANG_NAME.get(one, one)
+        return SYSTEM.replace("翻译成简体中文", f"翻译成{name}") \
+                     .replace("通顺的中文歌词", f"通顺的{name}歌词")
+    names = "、".join(LANG_NAME.get(t, t) for t in tgt)
+    order = "、".join(tgt)
+    return (
+        f"你是资深影视字幕翻译。把用户给出的台词分别翻译成{names}。"
+        f"硬性要求：严格按【目标语言】给出的顺序（{order}），每种语言只输出一行，"
+        "行首写语言代码、英文冒号和一个空格，行尾不加标点之外的任何内容；"
+        "不加引号、不加书名号、不解释、不注音、不写原文；"
+        "保持口语与人物语气，台词宁短勿长；人名、地名、专有名词沿用【参考译名】里的写法。"
+    )
+
+
 @dataclass
 class Ctx:
     pairs: list[tuple[str, str]] = field(default_factory=list)  # (source, translation)
@@ -84,6 +109,53 @@ def is_junk(src: str) -> bool:
     return False
 
 
+def clean_out_multi(s: str) -> str:
+    """Like clean_out() but keeps line breaks: one line per target language."""
+    s = (s or "").strip()
+    s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
+    s = s.replace("```", "").strip()
+    return s
+
+
+_LABEL_RE = re.compile(
+    r"^\s*(?:[-*\u2022]\s*)?([A-Za-z]{2,3}|[\u4e00-\u9fff]{1,4})\s*[:\uff1a]\s*(.+)$")
+
+
+def _norm_key(s: str) -> str:
+    low = (s or "").strip().lower()
+    for code, name in LANG_NAME.items():
+        if low == code or low == name:
+            return code
+    return low
+
+
+def parse_multi(out: str, targets: list[str]) -> str:
+    """Split a labelled multi-language reply into one paragraph per target, in order."""
+    if len(targets) <= 1:
+        return out
+    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+    got: dict[str, str] = {}
+    for ln in lines:
+        m = _LABEL_RE.match(ln)
+        if not m:
+            continue
+        key = _norm_key(m.group(1))
+        val = m.group(2).strip().strip('"').strip("\u201c\u201d").strip("\u300c\u300d").strip()
+        if key and val and key not in got:
+            got[key] = val
+    picked = [got.get(_norm_key(t)) for t in targets]
+    if all(picked):
+        return "\n".join(picked)  # type: ignore[arg-type]
+    if any(picked):
+        # Some languages were labelled and others were not: keep what we can trust
+        return "\n".join(p for p in picked if p)
+    # The model dropped the labels but kept one line per language: positional fallback
+    if len(lines) == len(targets):
+        return "\n".join(lines)
+    # Cannot split it honestly -- show the single best translation instead of garbage
+    return clean_out(out)
+
+
 class Translator:
     def __init__(
         self,
@@ -120,34 +192,35 @@ class Translator:
         if self._client:
             await self._client.aclose()
 
-    def _payload(self, model: str, text: str, lang: str, ctx: Ctx | None) -> dict:
-        parts = [f"【源语言】{LANG_NAME.get(lang, lang)}"]
-        if ctx and ctx.pairs:
-            ref = "\n".join(f"{s} => {d}" for s, d in ctx.pairs)
-            parts.append("【参考译名（仅供术语一致，不要翻译这些行）】\n" + ref)
-        parts.append("【待译台词】\n" + text.strip())
+    def _payload(self, model: str, text: str, lang: str, ctx: Ctx | None,
+                 targets: list[str] | None = None) -> dict:
+        tgt = list(targets or [])
         return {
             "model": model,
-            "max_tokens": self.max_tokens,
+            "max_tokens": self.max_tokens * max(1, len(tgt)),
             "temperature": 0,
             "thinking": {"type": "disabled"},
-            "system": SYSTEM,
-            "messages": [{"role": "user", "content": "\n\n".join(parts)}],
+            "system": system_prompt(tgt),
+            "messages": [{"role": "user",
+                          "content": build_user_content(text, lang, ctx, tgt)}],
         }
 
     def _pick_models(self) -> list[str]:
         ms = [m for m in self.models if m not in self.dead]
         return ms or self.models
 
-    async def translate(self, text: str, lang: str = "en", ctx: Ctx | None = None) -> str | None:
+    async def translate(self, text: str, lang: str = "en", ctx: Ctx | None = None,
+                        targets: list[str] | None = None) -> str | None:
         text = (text or "").strip()
         if is_junk(text):
             return None
+        tgt = list(targets or [])
         last_err = None
         for model in self._pick_models():
             t0 = time.monotonic()
             try:
-                r = await self._client.post(self.base, json=self._payload(model, text, lang, ctx))
+                r = await self._client.post(
+                    self.base, json=self._payload(model, text, lang, ctx, tgt))
                 dt = (time.monotonic() - t0) * 1000
                 if r.status_code != 200:
                     body = r.text[:220]
@@ -156,8 +229,10 @@ class Translator:
                         self.dead.add(model)
                     continue
                 j = r.json()
-                out = "".join(b.get("text", "") for b in j.get("content", []) if b.get("type") == "text")
-                out = clean_out(out)
+                raw = "".join(b.get("text", "") for b in j.get("content", [])
+                              if b.get("type") == "text")
+                out = (parse_multi(clean_out_multi(raw), tgt) if len(tgt) > 1
+                       else clean_out(raw))
                 if not out:
                     last_err = f"{model} 空输出"
                     continue
@@ -176,9 +251,18 @@ class Translator:
         return self.stats["ms"] / max(1, self.stats["ok"])
 
 
-def build_user_content(text: str, lang: str, ctx: Ctx | None) -> str:
+def build_user_content(text: str, lang: str, ctx: Ctx | None,
+                       targets: list[str] | None = None) -> str:
     """User message format shared by the cloud and local backends."""
     parts = [f"【源语言】{LANG_NAME.get(lang, lang)}"]
+    tgt = list(targets or [])
+    if len(tgt) > 1:
+        parts.append(f"【目标语言】共 {len(tgt)} 种，按此顺序各输出一行："
+                     + "、".join(tgt))
+        sample = "\n".join(f"{t}: ..." for t in tgt)
+        parts.append("【输出格式】每行 `语言代码: 译文`，不要输出其它任何内容\n" + sample)
+    elif len(tgt) == 1 and tgt[0] != "zh":
+        parts.append(f"【目标语言】{LANG_NAME.get(tgt[0], tgt[0])}")
     if ctx and ctx.pairs:
         ref = "\n".join(f"{s} => {d}" for s, d in ctx.pairs)
         parts.append("【参考译名（仅供术语一致，不要翻译这些行）】\n" + ref)
@@ -332,18 +416,20 @@ class LocalTranslator:
         return True, f"{dt:.0f}ms"
 
     # -------- translate --------
-    def _body(self, text: str, lang: str, ctx: Ctx | None, think: bool | None) -> dict:
+    def _body(self, text: str, lang: str, ctx: Ctx | None, think: bool | None,
+              targets: list[str] | None = None) -> dict:
+        tgt = list(targets or [])
         b = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM},
-                {"role": "user", "content": build_user_content(text, lang, ctx)},
+                {"role": "system", "content": system_prompt(tgt)},
+                {"role": "user", "content": build_user_content(text, lang, ctx, tgt)},
             ],
             "stream": False,
             "keep_alive": self.keep_alive,
             "options": {
                 "temperature": 0,
-                "num_predict": self.max_tokens,
+                "num_predict": self.max_tokens * max(1, len(tgt)),
                 "num_ctx": self.num_ctx,
                 "repeat_penalty": 1.05,
             },
@@ -352,17 +438,20 @@ class LocalTranslator:
             b["think"] = think
         return b
 
-    async def translate(self, text: str, lang: str = "en", ctx: Ctx | None = None) -> str | None:
+    async def translate(self, text: str, lang: str = "en", ctx: Ctx | None = None,
+                        targets: list[str] | None = None) -> str | None:
         text = (text or "").strip()
         if is_junk(text):
             return None
+        tgt = list(targets or [])
         url = self.base + "/api/chat"
         # Always disable thinking first: with it on, all 200 tokens go to thinking,
         # which yields empty content and runs 10x slower. Drop the field for old ollama.
         for attempt, think in enumerate((False, None)):
             t0 = time.monotonic()
             try:
-                r = await self._client.post(url, json=self._body(text, lang, ctx, think))
+                r = await self._client.post(
+                    url, json=self._body(text, lang, ctx, think, tgt))
                 dt = (time.monotonic() - t0) * 1000
                 if r.status_code == 400 and "think" in r.text.lower() and attempt == 0:
                     # Old ollama does not know the think parameter; retry without it
@@ -383,7 +472,8 @@ class LocalTranslator:
                     if attempt == 0:
                         self.last_err = "只出思考不出译文"
                         continue
-                out = clean_out(out)
+                out = (parse_multi(clean_out_multi(out), tgt) if len(tgt) > 1
+                       else clean_out(out))
                 if not out:
                     self.last_err = "空输出"
                     break
@@ -433,13 +523,14 @@ class FallbackTranslator:
             return await self.primary.warm()
         return False, "n/a"
 
-    async def translate(self, text: str, lang: str = "en", ctx: Ctx | None = None) -> str | None:
-        out = await self.primary.translate(text, lang, ctx)
+    async def translate(self, text: str, lang: str = "en", ctx: Ctx | None = None,
+                        targets: list[str] | None = None) -> str | None:
+        out = await self.primary.translate(text, lang, ctx, targets)
         if out:
             return out
         self.stats["fallback"] += 1
         print("[mt] 本地失败，退回云端", flush=True)
-        out = await self.backup.translate(text, lang, ctx)
+        out = await self.backup.translate(text, lang, ctx, targets)
         return out
 
     @property
