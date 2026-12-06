@@ -115,7 +115,8 @@ python LANlisten.py --list          # list loopback devices
 
 Drag the bar to move it, scroll on it to resize, right-click it to lock the position.
 The tray icon has the rest: display mode (original + translation / original only / translation only), history
-lines, and the settings panel (display mode, export content, rows, width, max height).
+lines, the settings panel (display mode, export content, rows, width, max height), and **Copy OBS source
+URL** for streamers.
 
 ### Configuration
 
@@ -146,6 +147,39 @@ Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable fro
 | `partial_interval_s` | `0.30` | minimum gap between two drafts of the same sentence |
 | `partial_min_growth_ms` | `150` | new speech required between drafts, so a pause never re-recognises the same audio |
 | `min_partial_chars` | `4` | drafts shorter than this many characters stay off screen |
+| `obs_source` | `true` | serve the local OBS subtitle page (`obs.py`); off = no port is bound |
+| `obs_port` | `8765` | port for that page; if it is taken the server slides to the next free one |
+
+### OBS / streaming: a clean subtitle source
+
+**Copy OBS source URL** in the tray puts a loopback address on the clipboard; paste it into an OBS
+**Browser** source to burn the subtitles into your stream:
+
+```
+http://127.0.0.1:8765/?show=partial&lang=both
+```
+
+This is deliberately not `live.html`. That page is for a human reading along (dark theme,
+timestamps, whole transcript); this one is for the camera: **transparent background, no controls,
+only the current sentence**, large type with a text shadow so it stays readable over video.
+
+| Param | Values | Meaning |
+|---|---|---|
+| `show` | `partial` (default) | the current sentence: the draft while speaking, the final once it lands |
+| | `final` | finals only, drafts never appear |
+| `lang` | `orig` | source line only |
+| | `trans` | translation line only |
+| | `both` (default) | source line plus translation line |
+| `size` | 10–200 | source font size in px (default 34); the translation is 0.82× that |
+| `bg` | any CSS colour | convenience for previewing in a browser — **do not pass it in OBS**, it kills the transparency |
+
+- Updates arrive over **SSE**, so the page changes the moment a subtitle does; an idle connection
+  costs nothing, and the browser reconnects by itself after a drop.
+- The server binds `127.0.0.1` only, so nothing on the LAN can reach it. `obs_port` picks the port
+  (default 8765); when it is busy the server slides to the next free port and logs the real URL.
+- Set `obs_source` to `false` to turn the server off entirely.
+- In OBS: stretch the source to full screen, enable "Refresh browser when scene becomes active",
+  and leave the custom CSS empty (transparent by default).
 
 ### Draft subtitles
 

@@ -76,6 +76,11 @@ DEFAULTS = {
     # Japanese has no spaces and the local models return almost no punctuation:
     # add a trailing 。 and a comma after a leading conjunction (しかし、…).
     "ja_punctuate": True,
+    # --- OBS clean subtitle source (see obs.py) ------------------------------
+    # Serve a transparent, control-free page on the loopback interface so OBS can
+    # use it as a browser source: http://127.0.0.1:8765/?show=partial&lang=both
+    "obs_source": True,
+    "obs_port": 8765,
     # --- global hotkeys (see hotkey.py) --------------------------------------
     # spec -> action; actions: pause / mode / hist / clear / quit.
     # Empty = no hotkeys. A combo needs at least one of ctrl/alt/shift/win.

@@ -72,11 +72,13 @@ def make_icon(state: str, size: int = 64) -> Image.Image:
 class Tray:
     def __init__(self, on_toggle, on_clear, on_quit, on_adjust, on_orig,
                  on_settings, on_open_log, on_open_dir, state="boot", on_hist=None,
-                 on_transcripts=None, on_live=None, on_mode=None, on_hotwords=None):
+                 on_transcripts=None, on_live=None, on_mode=None, on_hotwords=None,
+                 on_obs=None):
         self.on_hist = on_hist or (lambda: None)
         self.on_transcripts = on_transcripts or (lambda: None)
         self.on_live = on_live or (lambda: None)
         self.on_hotwords = on_hotwords or (lambda: None)
+        self.on_obs = on_obs or (lambda: None)
         self.hist = True
         self.on_toggle = on_toggle
         self.on_clear = on_clear
@@ -132,6 +134,7 @@ class Tray:
             pystray.MenuItem("打开配置文件夹", lambda i, it: self.on_open_dir()),
             pystray.MenuItem("打开字幕文件夹", lambda i, it: self.on_transcripts()),
             pystray.MenuItem("实时全文（Markdown）", lambda i, it: self.on_live()),
+            pystray.MenuItem("复制 OBS 源地址", lambda i, it: self.on_obs()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(f"退出 {APP}", lambda i, it: self.on_quit()),
         )

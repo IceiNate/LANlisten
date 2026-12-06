@@ -44,6 +44,7 @@ from norm import apply as tidy_text
 from mt import Ctx, LocalTranslator, clean_out, is_junk, load_token, make_translator
 from overlay import SubtitleOverlay, display_mode
 from liveview import LiveView
+import obs
 from vadseg import SileroSegmenter
 
 DBG = bool(os.environ.get("LANLISTEN_DEBUG"))
@@ -162,6 +163,9 @@ class Pipeline:
         self._cue_init = False
         self.session_dir = None
         self.live: LiveView | None = None
+        # OBS 干净字幕源（obs.py）：状态一直在，HTTP 服务按配置起停
+        self.obs_state = obs.ObsState()
+        self.obs_server: obs.ObsServer | None = None
         self.exit_after_file = False
         self.cap: LoopbackCapture | None = None
         self._feeder = None
@@ -178,6 +182,7 @@ class Pipeline:
         try:
             self.overlay.start()
             self.overlay.set_subtitle("", "LANlisten · 正在加载语音模型…", provisional=True)
+            self._obs_start()
 
             lang = self.cfg.get("lang") or None
             if lang == "auto":
@@ -217,6 +222,53 @@ class Pipeline:
             traceback.print_exc()
             self._state("error", str(e))
             self.overlay.set_subtitle("", f"启动失败：{e}", provisional=True)
+
+    # ---------------- OBS clean source ----------------
+    def _obs_push(self, kind: str, src: str, dst: str = ""):
+        """Publish one line to the OBS page; never raise into the pipeline."""
+        try:
+            self.obs_state.push(kind, src, dst)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _obs_start(self):
+        if not bool(self.cfg.get("obs_source", True)):
+            return
+        if self.obs_server is None:
+            self.obs_server = obs.ObsServer(self.obs_state,
+                                            port=int(self.cfg.get("obs_port") or 8765))
+        if self.obs_server.running or self.obs_server.start():
+            print(f"[obs] 供 OBS 使用：{self.obs_server.url()}", flush=True)
+        else:
+            print("[obs] 字幕源未启动（端口都被占用？）", flush=True)
+
+    def _obs_stop(self):
+        srv, self.obs_server = self.obs_server, None
+        if srv is not None:
+            try:
+                srv.stop()
+            except Exception as e:  # noqa: BLE001
+                print(f"[obs] 停止失败: {e}", flush=True)
+
+    def _obs_restart(self):
+        """Config changed: off stops the server, on (re)binds, a new port rebinds."""
+        if not bool(self.cfg.get("obs_source", True)):
+            self._obs_stop()
+            print("[obs] 已关闭字幕源", flush=True)
+            return
+        port = int(self.cfg.get("obs_port") or 8765)
+        if self.obs_server is None:
+            self._obs_start()
+        elif self.obs_server.running and self.obs_server.port == port:
+            return
+        else:
+            self.obs_server.restart(port)
+
+    def obs_url(self, show: str = "partial", lang: str = "both") -> str:
+        if self.obs_server is not None:
+            return self.obs_server.url(show, lang)
+        port = int(self.cfg.get("obs_port") or 8765)
+        return f"http://127.0.0.1:{port}/?show={show}&lang={lang}"
 
     def _state(self, state, msg=None):
         if self.on_state:
@@ -299,6 +351,7 @@ class Pipeline:
         if paused:
             self.seg.reset()
             self.overlay.clear()
+            self.obs_state.clear()
             print("[ui] 已暂停", flush=True)
         else:
             self.last_partial_src = ""
@@ -310,6 +363,7 @@ class Pipeline:
 
     def clear_subtitle(self):
         self.overlay.clear()
+        self.obs_state.clear()
         self.last_partial_src = ""
         self.last_final_src = ""
         self._utt_committed = ""
@@ -341,7 +395,7 @@ class Pipeline:
                   "tick_ms", "partial_interval_s", "min_partial_chars", "partial_min_growth_ms",
                   "hotwords", "replace_rules", "hotword_fuzzy", "hotword_fuzzy_sim",
                   "normalize_numbers", "ja_punctuate",
-                  "hotkeys", "obs_port", "mic_mode", "mic_device", "mic_gain",
+                  "hotkeys", "obs_source", "obs_port", "mic_mode", "mic_device", "mic_gain",
                   "target_langs", "asr_max_engines"):
             if k in patch and patch[k] is not None:
                 self.cfg[k] = patch[k]
@@ -363,6 +417,8 @@ class Pipeline:
             self.normalize_numbers = bool(self.cfg.get("normalize_numbers", True))
             self.ja_punctuate = bool(self.cfg.get("ja_punctuate", True))
             print(f"[norm] 数字规范化={self.normalize_numbers}、日语句读={self.ja_punctuate}", flush=True)
+        if any(k in patch for k in ("obs_source", "obs_port")):
+            self._obs_restart()
         self.overlay.apply_cfg()
 
     def _drop_pending_partials(self):
@@ -469,6 +525,7 @@ class Pipeline:
                            else self._last_out)
             self.overlay.set_subtitle(text, placeholder, provisional=True,
                                       committed_len=len(self._utt_committed))
+            self._obs_push("partial", text, "")
             # Cadence instrumentation: how often a new draft actually reaches the screen
             now = time.perf_counter()
             self.stats["partial"].append(res["ms"])
@@ -569,6 +626,7 @@ class Pipeline:
             self._emit_final(text, out, lang, t_recv, asr_ms, mt_ms, dur)
         else:
             self.overlay.set_subtitle(text, out, provisional=True)
+            self._obs_push("partial", text, out)
 
     def _emit_final(self, text, out, lang, t_recv, asr_ms, mt_ms, dur=0.0):
         if out and self.ctx:
@@ -589,6 +647,7 @@ class Pipeline:
         print(f"[{self.stats['seg']:03d}] ({lang}) {text}{arrow}"
               f"   [总 {e2e/1000:.2f}s = {cost}]", flush=True)
         self.overlay.set_subtitle(text, out, provisional=False)
+        self._obs_push("final", text, out)
         self._save_transcript(lang, text, out)
         self._save_cues(lang, text, out, t_recv, dur)
         self._last_show = time.perf_counter()
@@ -946,6 +1005,7 @@ class App:
             on_open_dir=self.open_data_dir,
             on_transcripts=self.open_transcripts,
             on_live=self.open_live_text,
+            on_obs=self.copy_obs_url,
             state="boot",
         )
         mode = str(self.cfg.get("subtitle_mode") or "both")
@@ -986,6 +1046,42 @@ class App:
             os.startfile(str(d))  # noqa: S606
         except Exception as e:  # noqa: BLE001
             print(f"[ui] 打开字幕文件夹失败: {e}", flush=True)
+
+    def copy_obs_url(self):
+        """Put the OBS browser-source URL on the clipboard (tray entry)."""
+        url = ""
+        try:
+            if self.pipeline:
+                url = self.pipeline.obs_url()
+        except Exception:  # noqa: BLE001
+            url = ""
+        if not url:
+            url = f"http://127.0.0.1:{int(self.cfg.get('obs_port') or 8765)}/?show=partial&lang=both"
+        ok = False
+        try:
+            import tkinter as tk
+
+            r = tk.Tk()
+            r.withdraw()
+            r.clipboard_clear()
+            r.clipboard_append(url)
+            r.update()
+            r.destroy()
+            ok = True
+        except Exception:  # noqa: BLE001
+            ok = False
+        if not ok:
+            try:
+                import subprocess
+
+                subprocess.run(["clip"], input=url.encode("utf-16-le"),
+                               check=False, creationflags=0x08000000)
+                ok = True
+            except Exception:  # noqa: BLE001
+                ok = False
+        print(f"[obs] OBS 浏览器源地址（已{'复制' if ok else '生成'}）：{url}", flush=True)
+        if self.tray and ok:
+            self.tray.notify(f"已复制 OBS 源地址：\n{url}")
 
     def open_live_text(self):
         """Open the auto-refreshing full-text view; a browser needs HTML, not raw Markdown."""
@@ -1110,6 +1206,7 @@ class App:
             pass
         try:
             if self.pipeline:
+                self.pipeline._obs_stop()
                 self.pipeline.stop()
         except Exception:  # noqa: BLE001
             pass
