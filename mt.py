@@ -370,6 +370,9 @@ class LocalTranslator:
         self.num_ctx = num_ctx
         self._warned_reload = False
         self.autostart = autostart
+        # True once this run actually had the model answering; only then is it worth asking
+        # Ollama to unload it on exit (otherwise we would evict another app's model).
+        self.used = False
         self._client: httpx.AsyncClient | None = None
         self.stats = {"ok": 0, "fail": 0, "ms": 0.0}
         self.last_err = ""
@@ -413,7 +416,27 @@ class LocalTranslator:
             # Gives a readable message when the model is not installed
             return False, f"HTTP {r.status_code} {body}"
         dt = (time.monotonic() - t0) * 1000
+        self.used = True
         return True, f"{dt:.0f}ms"
+
+    async def unload(self) -> bool:
+        """Ask Ollama to drop the model from VRAM now.
+
+        ``keep_alive: 0`` unloads the model at the end of this request; the ollama
+        service keeps running, so the next launch still starts quickly.
+        Returns True when the service answered.
+        """
+        if self._client is None or not self.used:
+            return False
+        try:
+            r = await self._client.post(
+                self.base + "/api/generate",
+                json={"model": self.model, "prompt": "", "stream": False, "keep_alive": 0},
+            )
+        except Exception as e:  # noqa: BLE001
+            self.last_err = f"{type(e).__name__}: {e}"
+            return False
+        return r.status_code == 200
 
     # -------- translate --------
     def _body(self, text: str, lang: str, ctx: Ctx | None, think: bool | None,
@@ -479,6 +502,7 @@ class LocalTranslator:
                     break
                 self.stats["ok"] += 1
                 self.stats["ms"] += dt
+                self.used = True
                 return out
             except Exception as e:  # noqa: BLE001
                 # Service died mid-request -> try waking it once, then retry

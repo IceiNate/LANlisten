@@ -122,6 +122,12 @@ DEFAULTS = {
     "ask_keep_transcript": True,
     # Auto-start the ollama service when it isn't running
     "ollama_autostart": True,
+    # On exit, ask Ollama to drop the model from VRAM. The ollama service itself keeps
+    # running, so the next launch only pays the model load, not the service start-up.
+    "unload_model_on_exit": True,
+    # On exit, wait this many seconds for the last sentences still being translated.
+    # Whatever is left after that is written to the transcript without a translation.
+    "exit_drain_s": 6.0,
     # Whether to fall back to cloud when local fails (skipped automatically without cloud credentials)
     "mt_fallback_cloud": True,
     # --- cloud backend (only used when mt_backend == "cloud") ---------------

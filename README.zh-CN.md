@@ -292,6 +292,8 @@ LANlisten.exe --process PotPlayerMini
 | `ollama_keep_alive` | `24h` | 多久不活动才卸载，避免每次重载 |
 | `ollama_num_ctx` | `2048` | 上下文长度。**必须和已加载实例一致**，否则每句重载模型（+5 秒） |
 | `ollama_autostart` | `true` | 没在跑时自动 `ollama serve` |
+| `unload_model_on_exit` | `true` | 退出时把模型从显存卸载（Ollama 服务继续跑，下次启动仍快） |
+| `exit_drain_s` | `6.0` | 退出前最多等这么多秒，让最后几句翻译落地；等不到的按原文记入字幕文件 |
 | `mt_fallback_cloud` | `true` | 本地失败时退回云端（需要有凭据） |
 
 - 首次唤醒约 5 秒，之后每句 **0.25~0.35 秒**。

@@ -146,6 +146,14 @@ class Pipeline:
         self._pending: tuple | None = None
         self._cur_item: tuple | None = None
         self._cur_task = None
+        # Exit handling: the consumer takes _pending under this lock so shutdown can
+        # take whatever is left and write it out instead of losing the sentence.
+        self._pend_lock = threading.Lock()
+        self._closing = False
+        self._warmed = False
+        # Set by stop() once the outstanding translations are done; the translation thread
+        # waits for it so the event loop is not torn down under an in-flight request.
+        self._mt_drained = threading.Event()
         self._last_mt: tuple[str, str] | None = None
         # Completed translation of the previous sentence: keep showing it during partials so the box height doesn't jump
         self._last_out = ""; self._last_src = ""
@@ -427,7 +435,21 @@ class Pipeline:
             print(f"[norm] 数字规范化={self.normalize_numbers}、日语句读={self.ja_punctuate}", flush=True)
         if any(k in patch for k in ("obs_source", "obs_port")):
             self._obs_restart()
+        # Switching from source-only to a translated mode: warm the model now, so the first
+        # sentence doesn't pay the full load. Startup skips the warm-up in source-only mode.
+        if display_mode(self.cfg) != "orig" and not self._warmed:
+            self._request_warm()
         self.overlay.apply_cfg()
+
+    def _request_warm(self):
+        """Ask the translation thread to warm the model, if it is up and we are not already warm."""
+        loop = getattr(self, "mt_loop", None)
+        if loop is None or getattr(self, "translator", None) is None or self._warmed:
+            return
+        try:
+            loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._warm_local()))
+        except Exception:  # noqa: BLE001
+            pass
 
     def _drop_pending_partials(self):
         """Draft-first: when the ASR falls behind, stale drafts are worthless, keep only the newest."""
@@ -587,17 +609,20 @@ class Pipeline:
         norm = _norm(text)
 
         if kind == "final" and self._last_mt is not None and self._last_mt[0] == norm:
-            self._pending = None
+            with self._pend_lock:
+                self._pending = None
             self._reused += 1
             self._emit_final(text, self._last_mt[1], lang, t_recv, asr_ms, mt_ms=0.0, dur=dur)
             return
 
-        cur = self._pending
+        with self._pend_lock:
+            cur = self._pending
         if cur is not None and cur[0] == "final" and kind == "partial":
             return
         if kind == "final":
             self.overlay.set_subtitle(text, "", provisional=True)
-        self._pending = item
+        with self._pend_lock:
+            self._pending = item
 
         if (
             kind == "final"
@@ -610,11 +635,11 @@ class Pipeline:
 
     async def _mt_consumer(self):
         while True:
-            item = self._pending
+            with self._pend_lock:
+                item, self._pending = self._pending, None
             if item is None:
                 await asyncio.sleep(0.02)
                 continue
-            self._pending = None
             self._cur_item = item
             self._cur_task = asyncio.ensure_future(self._do_translate(*item))
             try:
@@ -780,6 +805,18 @@ class Pipeline:
                     asyncio.ensure_future(self._warm_local())
                 while not self._stop.is_set():
                     await asyncio.sleep(0.2)
+                # Keep the loop alive while the main thread flushes the last translations,
+                # otherwise the consumer dies mid-request and the final line is lost.
+                try:
+                    grace = float(self.cfg.get("exit_drain_s", 6.0) or 0.0) + 2.0
+                except (TypeError, ValueError):
+                    grace = 8.0
+                try:
+                    await asyncio.to_thread(self._mt_drained.wait, grace)
+                except Exception:  # noqa: BLE001
+                    pass
+                if self.cfg.get("unload_model_on_exit", True):
+                    await self._unload_model()
                 await self.translator.__aexit__()
 
             self.mt_loop.run_until_complete(runner())
@@ -796,6 +833,7 @@ class Pipeline:
             ok, msg = False, f"{type(e).__name__}: {e}"
         dt = time.perf_counter() - t0
         if ok:
+            self._warmed = True
             print(f"[mt] 本地模型就绪 {dt:.1f}s（{msg}）", flush=True)
         else:
             print(f"[mt] 本地模型唤醒失败 {msg}", flush=True)
@@ -805,9 +843,63 @@ class Pipeline:
             except Exception:  # noqa: BLE001
                 pass
 
+    async def _unload_model(self):
+        """Drop the local model from VRAM on exit (the ollama service keeps running).
+
+        Ollama would otherwise hold the weights for ``ollama_keep_alive`` (24h by default),
+        which is several GB of VRAM doing nothing after the window is closed.
+        """
+        fn = getattr(getattr(self, "translator", None), "unload", None)
+        if fn is None:
+            return
+        try:
+            if await fn():
+                self._warmed = False
+                print("[mt] 已卸载本地模型，显存已释放（ollama 服务仍在）", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[mt] 卸载本地模型失败: {e}", flush=True)
+
     # ---------------- Teardown ----------------
+    def _drain_pending(self) -> None:
+        """Give the last sentence a chance to finish translating, then write the rest untranslated.
+
+        Without this the translation consumer is torn down mid-flight and the last lines
+        never reach transcript.txt even though they were recognised: they simply had no
+        translation yet. Waiting briefly keeps the file complete; the fallback write makes
+        sure a slow model costs a translation, not the whole sentence.
+        """
+        try:
+            wait_s = float(self.cfg.get("exit_drain_s", 6.0) or 0.0)
+        except (TypeError, ValueError):
+            wait_s = 6.0
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < wait_s:
+            with self._pend_lock:
+                idle = self._pending is None
+            if idle and self._cur_task is None:
+                break
+            time.sleep(0.02)
+        with self._pend_lock:
+            left, self._pending = self._pending, None
+        if left is None:
+            return
+        try:
+            _kind, text, lang, t_recv, asr_ms, dur = left
+        except (TypeError, ValueError):
+            return
+        if _kind != "final":
+            # A leftover draft is not a sentence: the final it belongs to either came
+            # through already or is being written by the consumer. Drop it silently.
+            return
+        print("[app] 退出前仍有句子未译完，先按原文写入字幕文件", flush=True)
+        try:
+            self._emit_final(text, "", lang, t_recv, asr_ms, 0.0, dur)
+        except Exception as e:  # noqa: BLE001
+            print(f"[app] 补写失败: {e}", flush=True)
+
     def stop(self):
         self._stop.set()
+        self._closing = True
         try:
             if self.cap is not None:
                 self.cap.stop()
@@ -818,8 +910,13 @@ class Pipeline:
                 self._feeder.join(timeout=0.3)
         except Exception:  # noqa: BLE001
             pass
+        # Audio is stopped, so the queue can only shrink: let the last translations land,
+        # then tell the translation thread it may tear the loop down.
+        self._drain_pending()
+        self._mt_drained.set()
         try:
-            self.overlay.clear()
+            if self.overlay is not None:
+                self.overlay.clear()
         except Exception:  # noqa: BLE001
             pass
         a, e, m = self.stats["asr"], self.stats["e2e"], self.stats["mt"]
@@ -837,6 +934,13 @@ class Pipeline:
                   f"  草稿ASR均值={np.mean(pd):.0f}ms  max={max(pd):.0f}ms", flush=True)
         if self.replacer.active:
             print(f"[hot] 本次统计：{self.replacer.summary()}", flush=True)
+        try:
+            if getattr(self, "asr", None) is not None:
+                self.asr.unload_all()
+                self.asr = None
+                print("[asr] 已释放识别引擎", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[asr] 释放识别引擎失败: {e}", flush=True)
 
 
 # ---------------- Process-level helpers ----------------

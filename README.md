@@ -133,6 +133,8 @@ Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable fro
 | `mt_backend` | `local` | `local` (Ollama) or `cloud` |
 | `ollama_model` | `qwen3.5:9b` | any model you have pulled |
 | `ollama_num_ctx` | `2048` | must match the resident Ollama instance, or every request reloads the model (+5 s) |
+| `unload_model_on_exit` | `true` | drop the model from VRAM on exit (the ollama service keeps running, so the next start is still fast) |
+| `exit_drain_s` | `6.0` | wait this long for the last translations before quitting; anything left is written to the transcript without one |
 | `cloud_base` | `""` | Anthropic-Messages-compatible endpoint URL |
 | `cloud_models` | `[]` | model names, tried in order |
 | `cloud_token_env` | `LANLISTEN_API_KEY` | env var holding the API key |
