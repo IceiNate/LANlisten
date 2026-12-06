@@ -30,7 +30,7 @@ speaker output ──WASAPI loopback──> Silero VAD ──> per-language ASR 
 - **Local translation** — defaults to Ollama with `qwen3.5:9b`: free, offline, ~0.2 s per sentence. Falls back to a cloud backend if you configure one.
 - **Scrolling history** — the last few lines stay on screen, fading out like a danmaku track.
 - **Long-sentence mode** — each line can wrap to 1–12 rows instead of being cut off.
-- **Per-session transcript folder** — every run writes `transcript.txt`, `subtitle.srt` and `subtitle.vtt`, and asks whether to keep them when you quit.
+- **Per-session transcript folder** — every run writes `transcript.txt`, `transcript.md`, `live.html`, `subtitle.srt` and `subtitle.vtt`, and asks whether to keep them when you quit. The log deliberately holds no subtitle text; [PRIVACY.md](PRIVACY.md) has the details.
 
 ## Requirements
 
@@ -113,14 +113,15 @@ python LANlisten.py --mic mix                        # system audio + microphone
 python LANlisten.py --mic only --mic-device "Headset"  # microphone only
 python LANlisten.py --target-langs ja                 # translate into Japanese
 python LANlisten.py --target-langs zh,ja              # show two translations at once
+python LANlisten.py --model my-cloud-model          # cloud translation model — not a local ASR model
 python LANlisten.py --file sample.wav               # test with a file
 python LANlisten.py --list          # list loopback devices
 ```
 
 Drag the bar to move it, scroll on it to resize, right-click it to lock the position.
 The tray icon has the rest: display mode (original + translation / original only / translation only), history
-lines, the settings panel (display mode, export content, rows, width, max height), and **Copy OBS source
-URL** for streamers.
+lines, the settings panel (display mode, export content, rows, width, max height), **Copy OBS source
+URL** for streamers, and **清空日志** (Clear log) to empty `LANlisten.log`.
 
 ### Configuration
 
@@ -147,7 +148,7 @@ Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable fro
 | `max_height_ratio` | `0.72` | whole-box height cap as a fraction of screen height, 0.30–0.95 |
 | `history_count` | `3` | fading history lines, 0 disables |
 | `show_original` | `true` | legacy alias for `subtitle_mode`, kept in sync on save |
-| `save_transcript` / `save_subtitle_file` | `true` | write txt / srt+vtt |
+| `save_transcript` / `save_subtitle_file` | `true` | `save_transcript` governs all five session files (txt/md/html/srt/vtt) — `false` writes none of them; `save_subtitle_file` turns srt+vtt off on their own |
 | `ask_keep_transcript` | `true` | ask on exit whether to keep this session's files |
 | `tick_ms` | `100` | how often the VAD looks at its buffer; lower = faster drafts, more CPU |
 | `partial_interval_s` | `0.30` | minimum gap between two drafts of the same sentence |
@@ -229,11 +230,11 @@ Change them through the `hotkeys` key, whose values are `pause` / `mode` / `hist
 
 ### OBS / streaming: a clean subtitle source
 
-**Copy OBS source URL** in the tray puts a loopback address on the clipboard; paste it into an OBS
-**Browser** source to burn the subtitles into your stream:
+**Copy OBS source URL** in the tray puts a loopback address carrying the token on the
+clipboard; paste it into an OBS **Browser** source to burn the subtitles into your stream:
 
 ```
-http://127.0.0.1:8765/?show=partial&lang=both
+http://127.0.0.1:8765/?token=YOUR_TOKEN&show=partial&lang=both
 ```
 
 This is deliberately not `live.html`. That page is for a human reading along (dark theme,
@@ -250,6 +251,8 @@ only the current sentence**, large type with a text shadow so it stays readable 
 | `size` | 10–200 | source font size in px (default 34); the translation is 0.82× that |
 | `bg` | any CSS colour | convenience for previewing in a browser — **do not pass it in OBS**, it kills the transparency |
 
+- The address carries a **token** — generated on first run and kept in `settings.json` — and
+  `/state` and `/events` return `403` without it. Paste the URL the tray gives you instead of typing one.
 - Updates arrive over **SSE**, so the page changes the moment a subtitle does; an idle connection
   costs nothing, and the browser reconnects by itself after a drop.
 - The server binds `127.0.0.1` only, so nothing on the LAN can reach it. `obs_port` picks the port
@@ -271,7 +274,7 @@ the pause.
   archived.
 - **Stale drafts are dropped**: the ASR queue keeps only the newest draft plus finals, so captions
   never fall behind.
-- Drafts never enter the history lines, `subtitle.txt`, or `srt/vtt`; only finalised sentences do.
+- Drafts never enter the history lines, `transcript.txt`, or `srt/vtt`; only finalised sentences do.
 - Cost: about three extra recognitions per second. Japanese/Chinese go through CPU sherpa
   (30–120 ms per draft); `en/ko/auto` use Whisper on GPU with `beam_size=1` for drafts.
 - Cheaper CPU: raise `partial_interval_s` to `0.6`. Steadier drafts: `0.5`–`0.9`.
@@ -376,16 +379,20 @@ itself every two seconds so the text grows while you listen and scrolls to the n
 The HTML shell exists because a browser does not render raw `.md` — it would just show source.
 
 On quit, if anything was written, a dialog asks whether to keep or delete that folder.
-Set `ask_keep_transcript` to `false` to keep everything silently, or `save_transcript` /
-`save_subtitle_file` to turn either output off entirely.
+Set `ask_keep_transcript` to `false` to keep everything silently. `save_transcript` is the
+master switch: `false` stops every file above being written, not just the text ones.
+`save_subtitle_file` turns `subtitle.srt` and `subtitle.vtt` off on their own. Where the
+log fits in — it holds no subtitle text, and it is cleared and rotated separately — is in
+[PRIVACY.md](PRIVACY.md).
 
 ### Measuring it
 
-The app prints a per-sentence breakdown to the log:
+The app prints a per-sentence breakdown to the log — timings and status only; the words
+themselves are deliberately left out:
 
 ```
-[rec] 待ってくれ。            ASR 31ms
-[mt ] 等等。                  190ms
+[rec] …                     ASR 31ms
+[mt ] …                     190ms
 [e2e] 0.47s
 ```
 
@@ -451,14 +458,19 @@ This is a subtitle and translation tool. It ships no content, no links, no scrap
 
 - You are responsible for what you point it at. Recording or transcribing copyrighted material may be restricted where you live; subtitles generated from a stream are for your own private viewing.
 - Speech recognition and machine translation are statistical. Output can be wrong, incomplete, or inappropriate. Never rely on it for safety-critical, medical, legal or financial information.
-- The optional cloud backend sends recognized text to whichever endpoint *you* configure. The default local backend sends nothing anywhere.
+- The optional cloud backend sends recognized text — plus up to four previous sentences, which `mt_send_context: false` stops — to whichever endpoint *you* configure. The default local backend sends nothing anywhere.
 - Nothing here is designed to defeat copy protection or redistribute copyrighted works.
 
 `mic_mode` can record the microphone alongside system audio, which means it can
-capture other participants in a call. Whether you may do that depends on your
-jurisdiction and, separately, on the terms of whatever you are capturing.
+capture other participants in a call — and, with `mix` or `only`, everyone
+physically in the room. Whether you may do that depends on your jurisdiction
+and, separately, on the terms of whatever you are capturing.
+
 [PRIVACY.md](PRIVACY.md) sets out exactly what is captured, what is written to
-disk, and what can leave the machine.
+disk, and what can leave the machine; [PRIVACY.zh-CN.md](PRIVACY.zh-CN.md) is the
+same document in Chinese. Neither the transcript files nor the log are encrypted,
+and the log holds no subtitle text, though it can still name a device, a model or
+a port. Security reports go through [SECURITY.md](SECURITY.md).
 
 Provided under the MIT license, without warranty of any kind.
 

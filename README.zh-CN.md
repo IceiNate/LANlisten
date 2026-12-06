@@ -25,7 +25,7 @@
 - **翻译在本机**：默认走本机 Ollama 的 qwen3.5:9b，不花钱、不联网、约 0.3 秒一句；没有 Ollama 或调用失败时自动退回云端。
 - **弹幕式历史**：最近几句译文会以渐淡的方式堆在当前字幕上方，像弹幕一样能回看上一句说了什么；行数可调，也可以一键关掉。
 - **可调字幕框**：行数（1~12）、宽度（屏宽 40~100%）、最大高度（屏高 30~90%）、字号、背景、位置都可调；长句自动折行撑高，但整框高度不会越界。
-- **每次一个文件夹留档**：本次运行的所有字幕落在 `%APPDATA%\LANlisten\transcripts\日期_时分秒\`，里面有 `transcript.txt`、`subtitle.srt`、`subtitle.vtt`；退出时会问你「保留还是删除」，不会悄悄给你攒一堆文件。
+- **每次一个文件夹留档**：本次运行的所有字幕落在 `%APPDATA%\LANlisten\transcripts\日期_时分秒\`，里面有 `transcript.txt`、`transcript.md`、`live.html`、`subtitle.srt`、`subtitle.vtt`；退出时会问你「保留还是删除」，不会悄悄给你攒一堆文件。日志里不写字幕正文，详见 [PRIVACY.zh-CN.md](PRIVACY.zh-CN.md)。
 
 ---
 
@@ -110,10 +110,10 @@ Whisper（省 1.3 GB，精度略降）。除此之外不需要手动配置任何
 - **保留历史字幕**（勾选=历史句堆在上方，不勾=只显示当前一句）
 - **设置…**：打开设置面板（识别语言、显示内容、导出内容、字号、背景不透明度、行数、宽度、最大高度、自动清除时间）
 - **清空字幕**
-- **打开日志** / **打开数据目录**
+- **打开日志** / **清空日志** / **打开数据目录**
 - **打开字幕文件夹**：直接打开本次运行的 `transcripts\日期_时分秒\`
 - **实时全文（Markdown）**：在浏览器里开一个自动刷新的全文页面，边听边往下长
-- **复制 OBS 源地址**：把 `http://127.0.0.1:8765/?show=partial&lang=both` 复制到剪贴板，直接粘进 OBS 的「浏览器源」
+- **复制 OBS 源地址**：把带 token 的 `http://127.0.0.1:8765/?token=YOUR_TOKEN&show=partial&lang=both` 复制到剪贴板，直接粘进 OBS 的「浏览器源」
 - **退出**
 
 ### 历史字幕（弹幕式）
@@ -151,10 +151,10 @@ Whisper（省 1.3 GB，精度略降）。除此之外不需要手动配置任何
 
 ### OBS / 直播：干净字幕源
 
-托盘菜单里的 **复制 OBS 源地址** 会把一个本机地址放到剪贴板，粘进 OBS 的「浏览器源」就能把字幕叠到画面上：
+托盘菜单里的 **复制 OBS 源地址** 会把一个带 token 的本机地址放到剪贴板，粘进 OBS 的「浏览器源」就能把字幕叠到画面上：
 
 ```
-http://127.0.0.1:8765/?show=partial&lang=both
+http://127.0.0.1:8765/?token=YOUR_TOKEN&show=partial&lang=both
 ```
 
 这一页和 `live.html` 是两套东西：`live.html` 是给人在浏览器里读的（深色背景、时间戳、历史全文），
@@ -170,6 +170,7 @@ http://127.0.0.1:8765/?show=partial&lang=both
 | `size` | 10~200 | 原文字号（px，默认 34），译文自动是它的 0.82 倍 |
 | `bg` | CSS 颜色 | 只是方便你在浏览器里预览时看背景，**OBS 里别传**，否则会把透明吃掉 |
 
+- 地址里带一个 **token**（首次启动生成后存进 `settings.json`，之后一直沿用）：不带 token 或 token 不对，`/state`、`/events` 一律返回 `403`。直接粘托盘「复制 OBS 源地址」给的完整地址，别手打。
 - 页面用 **SSE** 推送，字幕一变就刷新，屏幕上是真的实时；没有新内容时连接挂着不动，不占 CPU。浏览器/网络断开会自动重连。
 - 服务只绑 `127.0.0.1`，局域网里的其他机器连不上；端口由 `obs_port` 配置（默认 8765），被占用时自动顺延到后面的空闲端口，日志里会打印实际地址。
 - 不想开这个服务就把 `obs_source` 设成 `false`。
@@ -263,7 +264,7 @@ LANlisten.exe --target-langs zh,ja
 - 同一天开多次不会混在一起，每次都是独立文件夹，方便你只删某一次的。
 - 时间码是真实语音位置，`subtitle.srt` 可以直接挂进播放器，也可以 `ffmpeg -i 视频 -vf subtitles=subtitle.srt 输出.mp4` 烧进画面。
 - **退出时会问一句「本次共 N 句字幕…要保留吗？」**，选「否」直接删掉这个文件夹。不想被问就把 `ask_keep_transcript` 设成 `false`（那样就总是保留）。
-- 整个功能关掉：把 `settings.json` 里的 `"save_transcript"` 改成 `false`（txt/srt/vtt 一起关）。
+- 整个功能关掉：把 `settings.json` 里的 `"save_transcript"` 改成 `false`——上面五个文件（txt/md/html/srt/vtt）**一起停止写入**，不是只关文本那两个。只想关字幕文件就用 `save_subtitle_file`。日志是另外一份，不写字幕正文，详见 [PRIVACY.zh-CN.md](PRIVACY.zh-CN.md)。
 - 想恢复「半句也先翻一版」（更即时但会抖）：把 `"translate_partial"` 改成 `true`。
 
 ### 只听一个程序的声音
@@ -388,7 +389,7 @@ LANlisten.exe --process PotPlayerMini
 | `show_original` | `true` | **旧键，仅兼容**：读旧配置时映射成 `subtitle_mode`，保存时自动回写 |
 | `history_saved` | `3` | 上面那个开关被关掉后，记着原来的行数，方便再打开 |
 | `idle_clear_s` | `7.0` | 多久没有新字幕就清空当前句（历史仍然保留），秒 |
-| `save_transcript` | `true` | 关掉就不写 txt/srt/vtt |
+| `save_transcript` | `true` | 关掉就五个文件全不写（txt/md/html/srt/vtt）；只关字幕文件用 `save_subtitle_file` |
 | `ask_keep_transcript` | `true` | 退出时问「保留还是删除本次字幕」 |
 | `translate_partial` | `false` | 改成 `true` 则半句也先翻一版（更即时但译文会抖） |
 | `tick_ms` | `100` | VAD 多久看一次缓冲。越低草稿出得越快，CPU 也越忙（100 = 每个 tick 5 帧） |
@@ -475,6 +476,7 @@ LANlisten.exe --mic mix            :: 系统声音 + 麦克风一起识别（off
 LANlisten.exe --mic-device "麦克风"  :: 指定用哪个麦克风
 LANlisten.exe --target-langs ja   :: 译文用日语（默认简体中文）
 LANlisten.exe --target-langs zh,ja :: 中英日双语并显，两种译文同时上屏
+LANlisten.exe --model my-cloud-model :: 云端翻译后端用的模型名，和本地识别模型无关
 LANlisten.exe --list               :: 列出回环设备**和**麦克风
 LANlisten.exe --reset              :: 重置配置后启动
 ```
@@ -594,6 +596,6 @@ sherpa 的多语模型由 `LANlisten.spec` 自动从 `models-asr\` 收进 `_inte
 
 ## 隐私与录音
 
-`mic_mode` 可以把麦克风和系统声音一起录进来，这意味着它可以录到通话另一头的人。能不能这么做取决于所在地的法律，以及你所录内容的平台条款——这一点本工具无法替你判断。
+`mic_mode` 可以把麦克风和系统声音一起录进来，这意味着它可以录到通话另一头的人；`mix` 和 `only` 还会把屋里在场的人一并录进去。能不能这么做取决于所在地的法律，以及你所录内容的平台条款——这一点本工具无法替你判断。
 
-具体细节都在 [PRIVACY.md](PRIVACY.md)：它录什么、写到磁盘的什么位置、什么情况下才有内容离开本机（默认不会，默认走本机 Ollama）。简单说：音频不出本机，只有识别出的文字在你自己配置了云端翻译时才会发出去。
+具体细节都在 [PRIVACY.zh-CN.md](PRIVACY.zh-CN.md)（英文版 [PRIVACY.md](PRIVACY.md)）：它录什么、写到磁盘的什么位置、什么情况下才有内容离开本机（默认不会，默认走本机 Ollama）。简单说：音频不出本机，只有识别出的文字在你自己配置了云端翻译时才会发出去，且最多附上四组上文的原文与译文——`mt_send_context` 设成 `false` 就只发当前这一句。日志不含字幕正文，但可能留下设备名、模型名和端口。安全问题请按 [SECURITY.md](SECURITY.md) 的说明私下报告。

@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import sys
@@ -44,6 +45,11 @@ SHERPA_PACKAGES = [
     "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
 ]
 
+# Optional integrity table: downloaded file name -> expected sha256 (lowercase hex).
+# Empty on purpose -- add a digest only after checking it against the upstream
+# release page. Missing entries are recorded in the log, not enforced.
+SHA256: dict[str, str] = {}
+
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parent
@@ -68,6 +74,61 @@ def human(n: float) -> str:
             return f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.1f} GB"
+
+
+def verify_sha256(path: Path) -> None:
+    """Check a finished download against SHA256; record the digest when unset."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    actual = h.hexdigest()
+    expected = SHA256.get(path.name)
+    if not expected:
+        print(f"[models] {path.name} sha256={actual} (no expected digest configured, recording only)")
+        return
+    if actual.lower() != expected.strip().lower():
+        print(f"[models] sha256 mismatch: {path.name}", file=sys.stderr)
+        print(f"[models]   expected {expected}", file=sys.stderr)
+        print(f"[models]   actual   {actual}", file=sys.stderr)
+        path.unlink(missing_ok=True)
+        sys.exit(1)
+    print(f"[models] {path.name} sha256 ok")
+
+
+def _check_members(tf: tarfile.TarFile, root: Path) -> None:
+    """Refuse archive members that would be written outside ``root``."""
+    root_abs = os.path.abspath(root)
+    for m in tf.getmembers():
+        # Normalise separators: some Windows archivers store backslashes.
+        name = m.name.replace("\\", "/")
+        if name.startswith("/") or os.path.isabs(name) or (
+                len(name) > 1 and name[1] == ":" and name[0].isalpha()):
+            raise SystemExit(f"refusing archive member with absolute path: {m.name!r}")
+        if ".." in name.split("/"):
+            raise SystemExit(f"refusing archive member with '..': {m.name!r}")
+        if m.issym() or m.islnk():
+            link = (m.linkname or "").replace("\\", "/")
+            if link.startswith("/") or os.path.isabs(link) or ".." in link.split("/"):
+                raise SystemExit(f"refusing archive link that escapes: {m.name!r} -> {m.linkname!r}")
+        try:
+            (Path(root_abs) / name).resolve().relative_to(Path(root_abs).resolve())
+        except (ValueError, OSError):
+            raise SystemExit(f"refusing archive member resolving outside target: {m.name!r}") from None
+
+
+def extract_tarball(tar: Path, root: Path) -> None:
+    """Extract ``tar`` into ``root`` after validating every member path."""
+    with tarfile.open(tar, "r:bz2") as tf:
+        _check_members(tf, root)
+        try:
+            tf.extractall(root, filter="data")
+        except TypeError:
+            # Python < 3.11.4 has no extraction filters; the members are already
+            # path-validated above, so fall back and say so out loud.
+            print("[models] warning: this Python lacks tarfile extraction filters; "
+                  "extracting with validated member paths only")
+            tf.extractall(root)
 
 
 def fetch(url: str, dest: Path) -> None:
@@ -125,6 +186,7 @@ def download_whisper(which: str, check: bool) -> None:
             continue
         print(f"  {fn}")
         fetch(url, dest)
+        verify_sha256(dest)
 
 
 def sherpa_ok(name: str) -> bool:
@@ -145,9 +207,9 @@ def download_sherpa(check: bool) -> None:
             continue
         tar = root / f"{name}.tar.bz2"
         fetch(SHERPA_BASE + f"{name}.tar.bz2", tar)
+        verify_sha256(tar)
         print("  extracting...")
-        with tarfile.open(tar, "r:bz2") as tf:
-            tf.extractall(root)
+        extract_tarball(tar, root)
         tar.unlink(missing_ok=True)
 
 

@@ -39,6 +39,21 @@ Name: "autostart"; Description: "开机自动启动 LANlisten"; GroupDescription
 [Files]
 Source: "dist\LANlisten\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+; Documentation shipped next to the executable. Every entry is optional at
+; compile time (skipifsourcedoesntexist) so a checkout without the translated or
+; security documents still builds; the files are picked up as soon as they exist.
+Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "PRIVACY.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "SECURITY.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+
+; License texts for the bundled LGPL components (pystray, libsndfile). Optional:
+; see THIRD_PARTY_NOTICES.md, "Before release".
+Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\使用说明"; Filename: "{app}\README.md"

@@ -6,7 +6,6 @@ ctranslate2==4.9.2
 sherpa-onnx==2.0.3
 soundcard==0.4.6
 soundfile==0.14.0
-av==19.0.2
 pystray==0.19.5
 pillow==13.0.0
 numpy==2.5.5
