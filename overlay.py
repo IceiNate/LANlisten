@@ -344,6 +344,11 @@ class SubtitleOverlay:
         self.on_adjust_change = on_adjust_change
 
         self._lock = threading.Lock()
+        # Rendering runs on the window thread (wm_timer / wndproc) *and* on the
+        # caller's thread, and _create_dib frees the previous DIB whenever the
+        # composed height changes. Without this lock one thread can memmove into
+        # a buffer another thread has just deleted (access violation writing 0x...).
+        self._rlock = threading.RLock()
         self._orig = ""
         self._trans = ""
         self._prov = False
@@ -881,6 +886,10 @@ class SubtitleOverlay:
         return Image.alpha_composite(img, ov)
 
     def _render(self):
+        with self._rlock:
+            self._render_locked()
+
+    def _render_locked(self):
         if not self.hwnd:
             return
         with self._lock:
