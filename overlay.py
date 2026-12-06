@@ -275,6 +275,35 @@ def _trans_lines(text: str, px: int, max_w: float, max_lines: int) -> list[str]:
     return out
 
 
+def _fit_trans(trans: str, base_zh: int, max_w: float,
+               max_lines: int) -> tuple[int, list[str]]:
+    """Shrink the translation font until every language fits its own share of lines.
+
+    ``_trans_lines`` hands each language ``max_lines // n`` lines, so measuring the total
+    is useless: in two-language mode the total is always ``<= max_lines`` and the loop
+    would stop on the first pass, silently cutting the tail of a long translation
+    instead of shrinking it. Returns ``(px, lines)``.
+    """
+    text = trans or ""
+    parts = [p for p in text.split("\n") if p.strip()]
+    per = max(1, max_lines // len(parts)) if len(parts) > 1 else max_lines
+
+    def _fits(px: int) -> bool:
+        if len(parts) <= 1:
+            return len(_wrap(text, px, max_w)) <= max_lines
+        return all(len(_wrap(p, px, max_w)) <= per for p in parts)
+
+    px = base_zh
+    for shrink in (1.0, 0.92, 0.85, 0.78, 0.72):
+        px = max(16, int(base_zh * shrink))
+        if _fits(px):
+            break
+    lines = _trans_lines(text, px, max_w, max_lines)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]        # 缩到底仍然放不下：这才裁
+    return px, lines
+
+
 def _text_layer(lines: list[str], px: int, color, line_gap: float = 1.22,
                 crop: bool = True) -> Image.Image:
     if not lines:
@@ -728,13 +757,7 @@ class SubtitleOverlay:
         zh_lines: list[str] = []
         zh_px = base_zh
         if trans and want_trans:
-            for shrink in (1.0, 0.92, 0.85, 0.78, 0.72):
-                zh_px = max(16, int(base_zh * shrink))
-                zh_lines = _trans_lines(trans, zh_px, max_w * 0.92, max_lines)
-                if len(zh_lines) <= max_lines:
-                    break
-            if len(zh_lines) > max_lines:
-                zh_lines = zh_lines[:max_lines]
+            zh_px, zh_lines = _fit_trans(trans, base_zh, max_w * 0.92, max_lines)
 
         orig_lines: list[str] = []
         if orig and want_orig:

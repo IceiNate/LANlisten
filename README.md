@@ -323,8 +323,8 @@ LANlisten.exe --target-langs zh,ja
   `zh:` / `ja:` line each and the reply is split on those labels, so the cost is the extra few
   dozen tokens for the second line, not a second round trip.
 - Each language keeps **its own line** in the overlay (`max_lines` is the combined budget). When
-  text overflows, languages are truncated individually, so Chinese can never push Japanese off
-  the screen entirely.
+  text overflows the font shrinks first (28 → 20 px) and lines are only truncated at the smallest
+  size, so Chinese can never push Japanese off the screen entirely.
 - Parsing is **lenient**: an unlabelled two-line reply is read positionally, and a reply that
   contains only one language degrades to that one language instead of concatenating mismatched
   text.
