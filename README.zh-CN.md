@@ -29,26 +29,56 @@
 
 ---
 
-## 安装（推荐）
+## 为什么选这个
 
-发行包是 Inno Setup 做的安装程序，**三个文件必须放在同一个文件夹里**：
+「实时字幕」这类项目基本分三种：要你自己喂音频再自己渲染的**流式识别服务**、只服务某一个播放器的**插件**、
+或者压根是录麦克风做会议纪要的**会议助手**。这个是能直接用的桌面字幕层，而且下面的数字都是本机实测，不是宣传语。
 
+| | LANlisten | WhisperLiveKit | LiveCaptions-Translator | my-translator | AudioScript | hayamimi |
+|---|---|---|---|---|---|---|
+| Star | — | 11.3k | 4.2k | 1.3k | 500 | 469 |
+| 端到端延迟 | **0.44~0.65 秒**（实测） | 「超低延迟」，无具体数字 | 取决于系统 Live Captions | 云端约 2 秒 / 本地约 10 秒（其 README） | 未给出 | 均值约 0.24 秒，日语约 0.1 秒（其 README） |
+| 采集方式 | 系统混音**或单个进程** | 自己送音频进去 | 系统（走 Live Captions） | 系统 | 系统 / 麦克风 / 单应用 | 麦克风 / 系统 |
+| 字幕浮层 | 有，点击穿透，内置 | 无（服务 + 网页界面） | 有 | 有 | 有 | 终端 |
+| 翻译 | 有，本机大模型 | 可选 | 有 | 有 | 只内置中英互译 | 无 |
+| 完全离线 | 默认就是 | 看配置 | 要联网 | 仅本地模式 | 是 | 是 |
+| 花钱 | 0 | 0 ~ API 费 | API 费 | API 费 | 0 | 0 |
+
+具体领先在哪：
+
+- **延迟是量出来的。** 16 GB 显存的笔记本 GPU 上端到端 0.44~0.65 秒：切句 0.2 秒 + 识别 30~300 毫秒 + 本机翻译
+  150~350 毫秒。作为参照，`my-translator` 自己写的是「本地模式约 10 秒」。
+- **分语种路由，不是一个模型打天下。** 日语走 sherpa-onnx zipformer（同一批音频 RTF ≈ 0.015，比
+  Whisper large-v3 快约 14 倍；日语 CER **3.8%**，而 `whisper-large-v3-turbo` 是 13.8%），中文/粤语走
+  SenseVoice（自带标点和大小写），英语和韩语走 Whisper large-v3。别人不做这件事。
+- **边际成本为零。** 识别在本机、翻译在本机 9B 模型上，看两小时视频一分钱不花，音频一次都不出机器。
+- **进程级采集。** 只听一个程序，别的全忽略——不用装虚拟声卡，也不用把别的窗口静音。
+- **为「读」设计，不是为演示设计。** 稳定前缀（已确认的字永不重写）、只翻整句、弹幕式渐淡历史、
+  1~12 行折行、每场运行自动落一份 SRT/VTT/TXT/MD/实时 HTML。
+
+也要说清楚**它不是**什么：不是流式识别研究项目。句子要等一个静音阈值才出，所以最后一句话说完到字幕出现
+有 0.5~0.8 秒。想要逐字上屏，去看 WhisperLiveKit 的 AlignAtt / LocalAgreement——这块差距我不掩饰。
+
+---
+
+## 安装
+
+**只发源码，不发预编译包。** 装好模型后整个目录约 5.4 GB（其中 whisper 模型 2.9 GB 且几乎不可压缩），
+超出 GitHub Release 的单文件上限，所以没有 Release 资产——自己跑两条命令就行：
+
+```powershell
+git clone https://github.com/IceiNate/LANlisten.git
+cd LANlisten
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+python download_models.py          :: 约 3.2 GB，一次性，可断点续传
+python LANlisten.py
 ```
-LANlisten-Setup-1.0.0.exe      2.4 MB   双击这个
-LANlisten-Setup-1.0.0-1.bin   4003  MB  安装数据，别删别改名
-LANlisten-Setup-1.0.0-2.bin    170  MB  安装数据，别删别改名
-```
 
-> 为什么是三个文件：Inno Setup 单个安装文件上限约 4.2 GB，本包解压后 5.4 GB（其中 whisper 模型就有 2.9 GB 且几乎不可压缩），压缩后 4.17 GB 仍超线，只能分卷。分卷是透明的，双击 exe 就能装。
+`download_models.py` 只下载缺的那部分：`--check` 列出已有文件，`--whisper turbo` 换成小一号的
+Whisper（省 1.3 GB，精度略降）。除此之外不需要手动配置任何东西。
 
-安装过程：
-
-1. 双击 `LANlisten-Setup-1.0.0.exe`（需要管理员权限，装到 `C:\Program Files\LANlisten`）。
-2. 勾选是否创建桌面快捷方式；「开机自动启动」默认不勾。
-3. 安装约 1~2 分钟，结束后可立即启动。
-4. 卸载走「设置 → 应用」或开始菜单里的卸载项；`%APPDATA%\LANlisten` 里的字幕留档不会被删。
-
-也可以免安装：把 `LANlisten-Setup-1.0.0.exe /VERYSILENT /DIR="任意目录"` 装到别处，或直接用 `dist\LANlisten\` 整个文件夹运行 `LANlisten.exe`。
+想自己打成 `LANlisten.exe`，看「[重新打包](#重新打包)」。
 
 ---
 

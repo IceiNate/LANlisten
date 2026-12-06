@@ -36,26 +36,67 @@ speaker output ──WASAPI loopback──> Silero VAD ──> per-language ASR 
 - Windows 10 2004 or newer (process capture and WASAPI loopback need it)
 - NVIDIA GPU with ~3 GB free VRAM for Whisper large-v3 (CPU works, much slower)
 - [Ollama](https://ollama.com/) for local translation: `ollama pull qwen3.5:9b`
-- Python 3.12 only if you run from source
+- Python 3.12
+
+## Why this one
+
+Most "real-time subtitle" projects are one of three things: a streaming ASR *server* you still have
+to feed and render yourself, a plugin for one specific player, or a meeting assistant that records
+your microphone. This one is a finished desktop overlay, and the numbers are measured rather than
+claimed.
+
+| | LANlisten | WhisperLiveKit | LiveCaptions-Translator | my-translator | AudioScript | hayamimi |
+|---|---|---|---|---|---|---|
+| Stars | — | 11.3k | 4.2k | 1.3k | 500 | 469 |
+| Latency (end to end) | **0.44–0.65 s** (measured) | "ultra-low", no figure | Windows Live Captions latency | ~2 s cloud / ~10 s local (their README) | not stated | ~0.24 s avg, ~0.1 s for ja (their README) |
+| Captures | system mix **or one process** | audio you send it | system (via Live Captions) | system | system / mic / app | mic / system |
+| Subtitle overlay | yes, click-through, built in | no (server + web UI) | yes | yes | yes | terminal |
+| Translates | yes, local LLM | optional | yes | yes | built-in en↔zh only | no |
+| Fully offline | yes by default | depends on setup | needs cloud | local mode only | yes | yes |
+| Cost | 0 | 0–API | API | API | 0 | 0 |
+
+Concretely, where this one is ahead:
+
+- **Latency that is actually measured.** 0.44–0.65 s end to end on a 16 GB laptop GPU: 0.2 s of VAD,
+  30–300 ms of ASR, 150–350 ms of local translation. For reference, `my-translator` documents ~10 s
+  for its local mode.
+- **Per-language model routing, not one model for everything.** Japanese runs on a sherpa-onnx
+  zipformer (RTF ≈ 0.015, ~14× faster than Whisper large-v3 on the same clips and much more accurate
+  on Japanese: 3.8% CER vs 13.8% for `whisper-large-v3-turbo`), Chinese/Cantonese on SenseVoice
+  (punctuation and casing included), English and Korean on Whisper large-v3. Nobody else routes.
+- **Zero marginal cost.** Local ASR and a local 9B model mean a two-hour video costs nothing and
+  never touches the network.
+- **Per-process capture.** Listen to one app and ignore everything else — no virtual cable, no
+  muting your other windows.
+- **Built for reading, not for demos.** Stable prefix (confirmed text is never rewritten), whole
+  sentence translation only, fading danmaku history, 1–12 row wrapping, and SRT/VTT/TXT/MD/live-HTML
+  written per session.
+
+What it is *not*: a streaming ASR research project. Sentences are emitted after a silence threshold,
+so the first word lands 0.5–0.8 s after the speaker stops. If you want word-by-word ink, look at
+WhisperLiveKit's AlignAtt/LocalAgreement work — that is the honest gap.
 
 ## Install
 
-### Prebuilt
+### Source only
 
-Download the release, unzip it anywhere, run `LANlisten.exe`. Models are bundled in the release build (~5.4 GB total).
-
-### From source
+There are no prebuilt binaries and no releases. A working install is ~5.4 GB once the models are in
+place, which does not fit GitHub's release limits.
 
 ```powershell
 git clone https://github.com/IceiNate/LANlisten.git
 cd LANlisten
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
-python download_models.py
+python download_models.py            # ~3.2 GB, one time, resumable
 python LANlisten.py
 ```
 
-`download_models.py` fetches what is missing; nothing else needs manual setup.
+`download_models.py` fetches what is missing (`--check` lists what you already have, `--whisper turbo`
+picks the smaller Whisper). Nothing else needs manual setup.
+
+To make a standalone `LANlisten.exe`, see [Building](#building) — PyInstaller plus one `robocopy`
+for the CUDA DLLs.
 
 ## Usage
 
@@ -123,6 +164,33 @@ The app prints a per-sentence breakdown to the log:
 [mt ] 等等。                  190ms
 [e2e] 0.47s
 ```
+
+## Building
+
+```powershell
+python -m PyInstaller --noconfirm LANlisten.spec
+```
+
+The spec uses `SPECPATH`, so it builds from wherever you cloned it. Two things bite:
+
+1. `--noconfirm` deletes `dist\LANlisten` wholesale — move `models\` and `cuda\` out first if you
+   already have them there.
+2. PyInstaller does not pick up the CUDA DLLs that `ctranslate2` needs from `site-packages\nvidia\`.
+   Copy them into `dist\LANlisten\cuda\` or the app dies with
+   `Library cublas64_12.dll is not found or cannot be loaded`:
+
+```powershell
+$sp  = python -c "import site; print(site.getsitepackages()[0])"
+$dst = "dist\LANlisten\cuda"
+New-Item -ItemType Directory $dst -Force
+Copy-Item "$sp\nvidia\cublas\bin\*.dll" $dst
+Copy-Item "$sp\nvidia\cudnn\bin\*.dll" $dst
+Copy-Item "$sp\nvidia\cuda_runtime\bin\*.dll" $dst
+Copy-Item "$sp\nvidia\cuda_nvrtc\bin\*.dll" $dst
+```
+
+`install.iss` is the Inno Setup script for an installer. Note that the payload exceeds Inno's 4.2 GB
+single-file limit, so it emits `setup.exe` plus `.bin` slices which must ship together.
 
 ## How it works
 
