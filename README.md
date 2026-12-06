@@ -149,6 +149,70 @@ Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable fro
 | `min_partial_chars` | `4` | drafts shorter than this many characters stay off screen |
 | `obs_source` | `true` | serve the local OBS subtitle page (`obs.py`); off = no port is bound |
 | `obs_port` | `8765` | port for that page; if it is taken the server slides to the next free one |
+| `normalize_numbers` | `true` | write numbers as digits in zh/ja: `三千五百` → `3500`, `百分之三十` → `30%` |
+| `ja_punctuate` | `true` | add `、` and `。` to Japanese output that arrives without punctuation |
+| `hotword_fuzzy` | `true` | repair near-miss readings of hotwords by similarity, keeping trailing particles |
+| `hotword_fuzzy_sim` | `0.70` | similarity threshold for that repair; raise it if it starts eating real words |
+| `hotkeys` | five defaults | global hotkeys, see below; `{}` turns them off |
+
+### Hotword dictionary
+
+Tray → **Edit hotwords**, or edit `%APPDATA%\LANlisten\hotwords.txt` directly. A change applies to the
+**next** line of subtitle; text already on screen is left alone.
+
+One rule per line, two shapes:
+
+| Shape | Effect | Example |
+|---|---|---|
+| `wrong=right` | deterministic rewrite of the final text, starting at a word boundary | `兰里森=LANlisten` |
+| a bare word | hotword: participates in **fuzzy repair** of kana near-misses | `ハイタイ`, `タイタニック` |
+
+- Hotwords **do not change what the recogniser hears**; they repair the text afterwards. That is
+  deliberate: without sampling Whisper is nearly deterministic, so a prompt can only *add* tokens —
+  a hotword absent from the audio becomes a hallucination on every quiet passage.
+- **Fuzzy repair** is narrow by design: kana runs only, at most two characters of difference, three
+  characters minimum, and the run must start at a word boundary. A misheard tail is corrected while
+  the trailing particle is kept (`どのタイタニクは` → `どのタイタニックは`, never a bare
+  `どのタイタニック`).
+- Chinese cannot be repaired this way — one hanzi is a whole syllable — so put Chinese mistakes in
+  `错=对` instead.
+- Rules may contain punctuation (`Wi-Fi`), and are not cut at a sentence boundary.
+- Up to 500 rules; the rest is ignored.
+
+### Numbers and punctuation
+
+Both are on by default; edit `settings.json` and restart.
+
+- Numbers become digits in Chinese and Japanese, but **idioms are left alone** (`一流` "first-rate",
+  `万一` "just in case", `十分` "plenty") and a lone digit only converts when a counter follows it
+  (`个月`, `円`, `人`), so `一般人` never turns into `1般人`. A duration such as `十分钟` does become
+  `10分钟`.
+- Japanese gets `、` after connectives and a closing `。` when the recogniser omits it.
+- Neither touches English or Korean output, and neither touches the translation.
+
+### Global hotkeys
+
+They work while the subtitle box is unfocused. Five are bound by default:
+
+| Combo | Action |
+|---|---|
+| `Ctrl+Alt+P` | pause / resume recognition and translation |
+| `Ctrl+Alt+O` | cycle display mode: both → original only → translation only |
+| `Ctrl+Alt+H` | show / hide history lines |
+| `Ctrl+Alt+C` | clear the current line, keep history |
+| `Ctrl+Alt+Q` | quit |
+
+Change them through the `hotkeys` key, whose values are `pause` / `mode` / `hist` / `clear` / `quit`:
+
+```json
+"hotkeys": {"ctrl+shift+p": "pause", "ctrl+alt+m": "mode"}
+```
+
+- A combo **must include a modifier** (`ctrl` / `alt` / `shift` / `win`). A bare `f10` is refused so the
+  hotkey cannot swallow ordinary typing.
+- A combo already taken by another program, or a spec that does not parse, is skipped with one line in
+  the log — it never crashes the app.
+- `"hotkeys": {}` disables them entirely.
 
 ### OBS / streaming: a clean subtitle source
 
