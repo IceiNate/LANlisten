@@ -104,6 +104,7 @@ DEFAULTS = {
     # Microphone gain before mixing (1.0 = unity); raise it if your voice sits too low
     "mic_gain": 1.0,
     "asr_engine": "auto",
+    "asr_max_engines": 2,      # 常驻 ASR 引擎上限，超出按 LRU 卸载（1~4）
     # Translation backend: "local" = Ollama on this machine (fast, offline),
     # "cloud" = any Anthropic-Messages-compatible endpoint you configure below.
     "mt_backend": "local",

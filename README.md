@@ -157,6 +157,7 @@ Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable fro
 | `mic_device` | `""` | name fragment or device id; empty = system default microphone |
 | `mic_gain` | `1.0` | microphone gain applied before mixing; raise it if your voice sits too low |
 | `target_langs` | `[]` | translation languages; empty = Simplified Chinese, one entry switches the target, two entries show **both at once** |
+| `asr_max_engines` | `2` | max resident ASR engines (1–4); extra ones are evicted LRU, never the one mid-sentence |
 | `normalize_numbers` | `true` | write numbers as digits in zh/ja: `三千五百` → `3500`, `百分之三十` → `30%` |
 | `ja_punctuate` | `true` | add `、` and `。` to Japanese output that arrives without punctuation |
 | `hotword_fuzzy` | `true` | repair near-miss readings of hotwords by similarity, keeping trailing particles |
@@ -292,6 +293,18 @@ If instead you want *bilingual on screen but source-only on disk*, keep the disp
 | orig | auto (default) | source-only overlay, source-only archive, **translator never runs** |
 | both | orig | bilingual overlay, source-only archive |
 | both | trans | bilingual overlay, translation-only archive |
+
+### Engine pool and VRAM (LRU)
+
+Keeping whisper large-v3, sherpa-ja and SenseVoice all resident burns a lot of VRAM. At most
+`asr_max_engines` (default 2) are now kept in memory:
+
+- switching back to a recently used language costs no load at all;
+- a third engine evicts the least recently used one, logged as `[asr] 卸载引擎 ja（LRU，常驻 1/2）`;
+- **an engine in the middle of a sentence is never unloaded**; when nothing can be freed the pool
+  overflows temporarily (logged) instead of killing the running recognition;
+- `asr_max_engines: 1` is the most frugal (the old one-at-a-time behaviour), `3`–`4` suits
+  constant language switching.
 
 ### Two translations at once
 

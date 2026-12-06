@@ -1,4 +1,4 @@
-"""ASR engine routing: pick whisper or sherpa-onnx per language, loading only the one needed.
+"""ASR engine routing: pick whisper or sherpa-onnx per language, with an LRU model pool.
 
 Priority (config: asr_engine)
   auto    ja→sherpa-ja   zh/yue→sensevoice   others (incl. ko, auto-detect)→whisper
@@ -7,9 +7,16 @@ Priority (config: asr_engine)
 
 Note: Korean does not use SenseVoice — on short VAD-trimmed segments it inserts
 spaces between syllables ("조 금만 생각 을" instead of "조금만 생각을"); whisper has no such issue.
+
+Model pool (config: asr_max_engines, default 2)
+  Engines are kept resident and reused, so switching back to a language you just used costs
+  nothing. When a third engine would be needed the least recently used one is unloaded —
+  unless it is in the middle of a sentence, which is never interrupted.
 """
 from __future__ import annotations
 
+import gc
+import threading
 import time
 
 import numpy as np
@@ -17,6 +24,19 @@ import numpy as np
 import config as C
 
 SR = 16000
+DEFAULT_MAX_ENGINES = 2
+
+
+class _Entry:
+    """One resident engine plus its bookkeeping for the LRU pool."""
+
+    __slots__ = ("kind", "impl", "used", "busy")
+
+    def __init__(self, kind: str, impl):
+        self.kind = kind
+        self.impl = impl
+        self.used = 0     # monotonic tick of the last use; higher is more recent
+        self.busy = 0     # >0 while a sentence is being transcribed on this engine
 
 
 class AsrRouter:
@@ -26,8 +46,10 @@ class AsrRouter:
         self.lang = lang
         self.device = device or "cuda"
         self.verbose = verbose
-        self._impl = None
+        self._engines: dict[str, _Entry] = {}
         self._kind: str | None = None
+        self._tick = 0
+        self._lock = threading.RLock()
         self.load_ms = 0.0
         self.failed: dict[str, str] = {}
 
@@ -45,6 +67,21 @@ class AsrRouter:
         if lang in ("zh", "yue"):
             return "sensevoice"
         return "whisper"
+
+    @property
+    def max_engines(self) -> int:
+        raw = self.cfg.get("asr_max_engines", DEFAULT_MAX_ENGINES)
+        try:
+            n = int(raw)
+        except (TypeError, ValueError):
+            n = DEFAULT_MAX_ENGINES
+        return max(1, min(4, n))
+
+    @property
+    def resident(self) -> list[str]:
+        """Engine kinds currently in memory, least recently used first."""
+        with self._lock:
+            return [e.kind for e in sorted(self._engines.values(), key=lambda e: e.used)]
 
     # ---------------- Construction ----------------
     def _build(self, kind: str):
@@ -71,53 +108,123 @@ class AsrRouter:
             print(f"[asr] 引擎 {kind} 就绪 {self.load_ms/1000:.1f}s", flush=True)
         return impl
 
-    def _ensure(self):
-        kind = self.pick()
-        if kind == self._kind and self._impl is not None:
-            return
-        # Release the old engine (whisper holds VRAM)
-        self._impl = None
-        self._kind = kind
+    def _lru_victim(self) -> _Entry | None:
+        idle = [e for e in self._engines.values() if e.busy == 0]
+        if not idle:
+            return None
+        return min(idle, key=lambda e: e.used)
+
+    def _evict(self, entry: _Entry) -> None:
+        entry.impl = None
+        del self._engines[entry.kind]
+        if self.verbose:
+            print(f"[asr] 卸载引擎 {entry.kind}（LRU，常驻 {len(self._engines)}/{self.max_engines}）",
+                  flush=True)
+        # whisper large-v3 holds several GB of VRAM; drop it for real before the next load
+        gc.collect()
         try:
-            self._impl = self._build(kind)
-        except Exception as e:  # noqa: BLE001
-            self.failed[kind] = f"{type(e).__name__}: {e}"
-            if self.verbose:
-                print(f"[asr] 引擎 {kind} 失败: {self.failed[kind]}", flush=True)
-            if kind != "whisper":
-                # Fall back to whisper
-                print("[asr] 退回 whisper", flush=True)
-                self._kind = "whisper"
-                self._impl = self._build("whisper")
-            else:
-                raise
+            import torch  # noqa: F401
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _ensure(self, kind: str | None = None) -> _Entry:
+        kind = kind or self.pick()
+        with self._lock:
+            entry = self._engines.get(kind)
+            if entry is not None:
+                self._tick += 1
+                entry.used = self._tick
+                self._kind = kind
+                return entry
+
+            # Make room first: never unload an engine that is mid-sentence
+            while len(self._engines) >= self.max_engines:
+                victim = self._lru_victim()
+                if victim is None:
+                    if self.verbose:
+                        print("[asr] 引擎都在处理句子，暂不卸载（临时超出常驻上限）", flush=True)
+                    break
+                self._evict(victim)
+
+            self._kind = kind
+            try:
+                impl = self._build(kind)
+            except Exception as e:  # noqa: BLE001
+                self.failed[kind] = f"{type(e).__name__}: {e}"
+                if self.verbose:
+                    print(f"[asr] 引擎 {kind} 失败: {self.failed[kind]}", flush=True)
+                if kind != "whisper" and "whisper" not in self._engines:
+                    # Fall back to whisper; it is the one engine that always works
+                    print("[asr] 退回 whisper", flush=True)
+                    self._kind = "whisper"
+                    impl = self._build("whisper")
+                    kind = "whisper"
+                elif kind != "whisper" and "whisper" in self._engines:
+                    self._kind = "whisper"
+                    entry = self._engines["whisper"]
+                    self._tick += 1
+                    entry.used = self._tick
+                    return entry
+                else:
+                    raise
+
+            self._tick += 1
+            entry = _Entry(kind, impl)
+            entry.used = self._tick
+            self._engines[kind] = entry
+            return entry
 
     # ---------------- Public interface ----------------
+    @property
+    def impl(self):
+        entry = self._engines.get(self._kind or "")
+        return entry.impl if entry is not None else None
+
     def warmup(self):
-        self._ensure()
+        self._ensure(self.pick())
 
     def transcribe(self, audio: np.ndarray, partial: bool = False) -> dict | None:
-        if self._impl is None:
-            self._ensure()
-        return self._impl.transcribe(audio, partial=partial)
+        entry = self._ensure(self.pick())
+        with self._lock:
+            entry.busy += 1
+        try:
+            return entry.impl.transcribe(audio, partial=partial)
+        finally:
+            with self._lock:
+                entry.busy -= 1
 
     def set_lang(self, lang: str | None):
         if lang == self.lang:
             return
         self.lang = lang
-        if self.pick() != self._kind:
+        kind = self.pick()
+        entry = self._engines.get(kind)
+        if entry is None:
             if self.verbose:
-                print(f"[asr] 切换引擎 → {self.pick()}", flush=True)
-            self._kind = None
-            self._ensure()
+                print(f"[asr] 切换引擎 → {kind}", flush=True)
+            self._ensure(kind)
         else:
-            impl = self._impl
+            self._tick += 1
+            entry.used = self._tick
+            self._kind = kind
+            impl = entry.impl
             if impl is not None and hasattr(impl, "set_lang"):
                 impl.set_lang(lang)
 
+    def unload_all(self):
+        with self._lock:
+            for entry in list(self._engines.values()):
+                entry.impl = None
+            self._engines.clear()
+            self._kind = None
+
     @property
     def avg_ms(self) -> float:
-        return getattr(self._impl, "avg_ms", 0.0) if self._impl is not None else 0.0
+        impl = self.impl
+        return getattr(impl, "avg_ms", 0.0) if impl is not None else 0.0
 
     @property
     def engine(self) -> str:
