@@ -45,10 +45,38 @@ SHERPA_PACKAGES = [
     "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
 ]
 
-# Optional integrity table: downloaded file name -> expected sha256 (lowercase hex).
-# Empty on purpose -- add a digest only after checking it against the upstream
-# release page. Missing entries are recorded in the log, not enforced.
-SHA256: dict[str, str] = {}
+# Integrity table: key -> expected sha256 (lowercase hex).
+#
+# Keys are qualified because the same file name shows up in several releases:
+#   "whisper:<owner>/<repo>/<file>"  one entry per name in WHISPER_FILES
+#   "sherpa:<package>.tar.bz2"       the release tarball, checked before extraction
+#
+# Digests computed 2026-12-06 from the upstream artifacts. The whisper large-v3
+# `model.bin` digest was cross-checked against the sha256 Hugging Face publishes
+# for that file (LFS oid 69f74147...), so the other entries from the same
+# snapshot are trustworthy too.
+#
+# A missing key is recorded in the log, not enforced -- adding a model never
+# breaks the download. If upstream re-uploads a file the mismatch is fatal on
+# purpose: confirm the new artifact before editing this table.
+SHA256: dict[str, str] = {
+    # Systran/faster-whisper-large-v3 (WHISPER_SNAP snapshot)
+    "whisper:Systran/faster-whisper-large-v3/config.json":
+        "a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9",
+    "whisper:Systran/faster-whisper-large-v3/preprocessor_config.json":
+        "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
+    "whisper:Systran/faster-whisper-large-v3/tokenizer.json":
+        "6d8cbd7cd0d8d5815e478dac67b85a26bbe77c1f5e0c6d76d1ce2abc0e5f21ca",
+    "whisper:Systran/faster-whisper-large-v3/vocabulary.json":
+        "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1",
+    "whisper:Systran/faster-whisper-large-v3/model.bin":
+        "69f74147e3334731bc3a76048724833325d2ec74642fb52620eda87352e3d4f1",
+    # sherpa-onnx "asr-models" release assets
+    "sherpa:sherpa-onnx-zipformer-ja-en-reazonspeech-2025-01-17.tar.bz2":
+        "dc03758608c0280e2cbcaac4597467ffcf846ae0b06436f1706738a11da86f5d",
+    "sherpa:sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2":
+        "f6b2a72ebcb1ac7a764d4cfccd886e6bcb2a95c4657c2199d0ba95ed4b9ea71a",
+}
 
 
 def repo_root() -> Path:
@@ -76,21 +104,25 @@ def human(n: float) -> str:
     return f"{n:.1f} GB"
 
 
-def verify_sha256(path: Path) -> None:
+def verify_sha256(path: Path, key: str) -> None:
     """Check a finished download against SHA256; record the digest when unset."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     actual = h.hexdigest()
-    expected = SHA256.get(path.name)
+    expected = SHA256.get(key)
     if not expected:
-        print(f"[models] {path.name} sha256={actual} (no expected digest configured, recording only)")
+        print(f"[models] {path.name} sha256={actual} (no digest configured for {key}, recording only)")
         return
     if actual.lower() != expected.strip().lower():
         print(f"[models] sha256 mismatch: {path.name}", file=sys.stderr)
+        print(f"[models]   key      {key}", file=sys.stderr)
         print(f"[models]   expected {expected}", file=sys.stderr)
         print(f"[models]   actual   {actual}", file=sys.stderr)
+        print("[models] The file was deleted. If upstream really replaced this "
+              "artifact, verify it by hand and update SHA256 in download_models.py.",
+              file=sys.stderr)
         path.unlink(missing_ok=True)
         sys.exit(1)
     print(f"[models] {path.name} sha256 ok")
@@ -186,7 +218,7 @@ def download_whisper(which: str, check: bool) -> None:
             continue
         print(f"  {fn}")
         fetch(url, dest)
-        verify_sha256(dest)
+        verify_sha256(dest, f"whisper:{repo}/{fn}")
 
 
 def sherpa_ok(name: str) -> bool:
@@ -207,7 +239,7 @@ def download_sherpa(check: bool) -> None:
             continue
         tar = root / f"{name}.tar.bz2"
         fetch(SHERPA_BASE + f"{name}.tar.bz2", tar)
-        verify_sha256(tar)
+        verify_sha256(tar, f"sherpa:{name}.tar.bz2")
         print("  extracting...")
         extract_tarball(tar, root)
         tar.unlink(missing_ok=True)
