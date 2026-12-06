@@ -20,6 +20,9 @@ ACC = "#4C9AFF"
 
 LANGS = [("自动识别", "auto"), ("日语", "ja"), ("英语", "en"), ("韩语", "ko"), ("中文", "zh")]
 EXPORTS = [("跟随显示内容", "auto"), ("原文 + 译文", "both"), ("仅原文", "orig"), ("仅译文", "trans")]
+ENGINES = [("自动", "auto"), ("sherpa", "sherpa"), ("whisper", "whisper")]
+DEVICES = [("自动", "auto"), ("CUDA", "cuda"), ("CPU", "cpu")]
+MICS = [("不录音", "off"), ("混音", "mix"), ("只听麦克风", "only")]
 
 HOT_HINT = ("一行一条：错=对         不带 = 的行是热词\n"
             "例：ハイタン=ハイタイ / 泰坦尼克 / フォートナイト\n"
@@ -28,16 +31,29 @@ HOT_HINT = ("一行一条：错=对         不带 = 的行是热词\n"
 
 class Panel:
     def __init__(self, on_change, on_adjust, title="LANlisten 设置",
-                 on_hotwords=None, hotwords_path=None):
+                 on_hotwords=None, hotwords_path=None, cfg=None):
         self.on_change = on_change
         self.on_adjust = on_adjust
         self.on_hotwords = on_hotwords or (lambda: None)
         self.hot_path = hotwords_path
         self.title = title
+        # First fill: the caller's cfg seeds every widget before the window is shown
+        self._cfg = dict(cfg or {})
         self.q: queue.Queue = queue.Queue()
         self.root = None
         self.win = None
         self.editor = None
+        # Scrollable body (see _build): the settings outgrew one screen
+        self._wrap = None
+        self.body = None
+        self._body_win = None
+        self.canvas = None
+        self.sb = None
+        self._sb_pending = False
+        self._sb_shown = False
+        self._fitted = False
+        self._w = 380
+        self._pad = 20
         self._loading = False
         self._built = False
         self._thread = None
@@ -59,7 +75,9 @@ class Panel:
             self._thread.join(timeout=2.0)
 
     def sync(self, cfg: dict):
-        self.q.put(("sync", dict(cfg)))
+        cfg = dict(cfg)
+        self._cfg = cfg
+        self.q.put(("sync", cfg))
 
     def set_adjust(self, on: bool):
         self.q.put(("adjust", bool(on)))
@@ -99,13 +117,44 @@ class Panel:
         self.win.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(40, (sh - H) // 3)}")
 
         pad = 20
-        wrap = tk.Frame(self.win, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=pad, pady=pad)
+        outer = tk.Frame(self.win, bg=BG)
+        outer.pack(fill="both", expand=True, padx=pad, pady=pad)
+        self._wrap = outer
+        self._pad = pad
 
-        tk.Label(wrap, text="LANlisten", bg=BG, fg=FG,
+        tk.Label(outer, text="LANlisten", bg=BG, fg=FG,
                  font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
-        tk.Label(wrap, text="实时监听系统声音 · 原文 + 中文翻译",
+        tk.Label(outer, text="实时监听系统声音 · 原文 + 中文翻译",
                  bg=BG, fg=SUB, font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(2, 14))
+
+        # Buttons are packed before the body: the body scrolls, so it can never squeeze them out
+        btns = tk.Frame(outer, bg=BG)
+        btns.pack(fill="x", side="bottom")
+        tk.Button(btns, text="恢复默认", command=self._reset, bg=CARD, fg=FG,
+                  activebackground="#2A2F38", activeforeground=FG, relief="flat",
+                  bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
+            side="left", expand=True, fill="x", ipady=7, padx=(0, 6))
+        tk.Button(btns, text="关闭", command=self._hide, bg=ACC, fg="#FFFFFF",
+                  activebackground="#3B82F6", activeforeground="#FFFFFF", relief="flat",
+                  bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
+            side="left", expand=True, fill="x", ipady=7, padx=(6, 0))
+
+        # Scrollable body: "引擎与设备" pushed the panel past one screen
+        holder = tk.Frame(outer, bg=BG)
+        holder.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(holder, bg=BG, highlightthickness=0, bd=0,
+                                width=1, height=1, yscrollincrement=24)
+        self.sb = tk.Scrollbar(holder, orient="vertical", command=self.canvas.yview,
+                               bg=CARD, troughcolor=BG, activebackground=SUB,
+                               relief="flat", bd=0, width=8)
+        self.canvas.configure(yscrollcommand=self.sb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        wrap = tk.Frame(self.canvas, bg=BG)
+        self.body = wrap
+        self._body_win = self.canvas.create_window((0, 0), window=wrap, anchor="nw")
+        wrap.bind("<Configure>", self._on_body_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.win.bind("<MouseWheel>", self._on_wheel)
 
         # Language
         row = tk.Frame(wrap, bg=BG)
@@ -156,6 +205,43 @@ class Panel:
                   bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
             side="left", ipadx=10, ipady=3)
 
+        # 引擎与设备：启动时读一次，改完要重启；麦克风模式例外，改完立即重建采集设备
+        self._section(wrap, "引擎与设备")
+
+        row = self._row(wrap, "识别引擎")
+        self.engine_var = tk.StringVar(value=ENGINES[0][0])
+        self.cmb_engine = ttk.Combobox(row, textvariable=self.engine_var, state="readonly",
+                                       values=[n for n, _ in ENGINES], width=13)
+        self.cmb_engine.pack(side="left")
+        self.cmb_engine.bind("<<ComboboxSelected>>", self._on_engine)
+        self._hint(row, "重启后生效")
+
+        row = self._row(wrap, "模型目录")
+        self.ent_model = self._entry(row, "留空自动查找", "model_dir")
+        self._hint(row, "重启后生效")
+
+        row = self._row(wrap, "计算设备")
+        self.dev_var = tk.StringVar(value=DEVICES[0][0])
+        self.cmb_dev = ttk.Combobox(row, textvariable=self.dev_var, state="readonly",
+                                    values=[n for n, _ in DEVICES], width=13)
+        self.cmb_dev.pack(side="left")
+        self.cmb_dev.bind("<<ComboboxSelected>>", self._on_device)
+        self._hint(row, "重启后生效")
+
+        row = self._row(wrap, "翻译模型")
+        self.ent_ollama = self._entry(row, "Ollama 模型名", "ollama_model")
+        self._hint(row, "重启后生效")
+
+        row = self._row(wrap, "麦克风")
+        self.mic_var = tk.StringVar(value=MICS[0][0])
+        self.cmb_mic = ttk.Combobox(row, textvariable=self.mic_var, state="readonly",
+                                    values=[n for n, _ in MICS], width=13)
+        self.cmb_mic.pack(side="left")
+        self.cmb_mic.bind("<<ComboboxSelected>>", self._on_mic_mode)
+        self._hint(row, "改完立即生效")
+
+        self.scale_mic = self._slider(wrap, "麦克风增益", 0.5, 3.0, 0.1, self._on_mic_gain)
+
         # Adjust mode
         self.btn_adjust = tk.Button(wrap, text="调整字幕框位置", command=self._toggle_adjust,
                                     bg=CARD, fg=FG, activebackground="#2A2F38",
@@ -166,18 +252,17 @@ class Panel:
         tk.Label(wrap, text="调整模式下：拖动移动 · 滚轮缩放 · 右键锁定",
                  bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 14))
 
-        btns = tk.Frame(wrap, bg=BG)
-        btns.pack(fill="x", side="bottom")
-        tk.Button(btns, text="恢复默认", command=self._reset, bg=CARD, fg=FG,
-                  activebackground="#2A2F38", activeforeground=FG, relief="flat",
-                  bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
-            side="left", expand=True, fill="x", ipady=7, padx=(0, 6))
-        tk.Button(btns, text="关闭", command=self._hide, bg=ACC, fg="#FFFFFF",
-                  activebackground="#3B82F6", activeforeground="#FFFFFF", relief="flat",
-                  bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
-            side="left", expand=True, fill="x", ipady=7, padx=(6, 0))
-
         self._built = True
+        # 用调用方给的 cfg 先把控件填好，窗口第一次显示时就是真实状态
+        if self._cfg:
+            self._loading = True
+            try:
+                self._set_widgets(self._cfg)
+            finally:
+                self._loading = False
+        self._apply_mic_state()
+        self._fit_window()
+        self._update_scrollbar()
         self.win.withdraw()
 
     def _slider(self, parent, label, lo, hi, step, cmd):
@@ -197,6 +282,172 @@ class Panel:
         s.pack(fill="x")
         s._val_label = val
         return s
+
+    def _section(self, parent, text):
+        """分组标题 + 一条细线，颜色沿用面板其余部分。"""
+        box = tk.Frame(parent, bg=BG)
+        box.pack(fill="x", pady=(8, 8))
+        tk.Label(box, text=text, bg=BG, fg=SUB, anchor="w",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        tk.Frame(box, bg=CARD, height=1).pack(side="left", fill="x", expand=True,
+                                             padx=(10, 0), pady=(7, 0))
+
+    def _row(self, parent, label):
+        """标签列 + 控件行，标签宽度与上面几行一致（9 个字宽）。"""
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x", pady=(0, 10))
+        tk.Label(row, text=label, bg=BG, fg=FG, width=9, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        return row
+
+    def _hint(self, parent, text):
+        tk.Label(parent, text=text, bg=BG, fg=SUB, anchor="e",
+                 font=("Microsoft YaHei UI", 8)).pack(side="right")
+
+    def _entry(self, parent, hint, key):
+        """单行输入：回车或失焦才提交，绝不按键提交。
+
+        tkinter 没有 placeholder，空的时候塞灰色提示字，聚焦时清掉、失焦再放回。
+        """
+        var = tk.StringVar(value="")
+        ent = tk.Entry(parent, textvariable=var, bg=CARD, fg=FG, insertbackground=FG,
+                       relief="flat", bd=0, width=12, font=("Microsoft YaHei UI", 9),
+                       highlightthickness=0, disabledbackground=CARD,
+                       selectbackground=ACC, selectforeground="#FFFFFF")
+        ent.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 8))
+        ent._ph_text = hint
+        ent._ph_shown = False
+        ent._key = key
+        ent._last = None
+
+        def on_out(_e=None):
+            self._commit_entry(ent)
+            self._ph_sync(ent)
+
+        def on_ret(_e=None):
+            self._commit_entry(ent)
+            return "break"
+
+        ent.bind("<FocusIn>", lambda _e=None: self._ph_hide(ent))
+        ent.bind("<FocusOut>", on_out)
+        ent.bind("<Return>", on_ret)
+        ent.bind("<KP_Enter>", on_ret)
+        self._ph_show(ent)
+        return ent
+
+    def _ph_show(self, ent):
+        text = getattr(ent, "_ph_text", "")
+        if not text or getattr(ent, "_ph_shown", False):
+            return
+        ent._ph_shown = True
+        ent.delete(0, "end")
+        ent.insert(0, text)
+        ent.config(fg=SUB)
+
+    def _ph_hide(self, ent):
+        if not getattr(ent, "_ph_shown", False):
+            return
+        ent._ph_shown = False
+        ent.delete(0, "end")
+        ent.config(fg=FG)
+
+    def _ph_sync(self, ent):
+        if not getattr(ent, "_ph_shown", False) and not ent.get().strip():
+            self._ph_show(ent)
+
+    def _entry_value(self, ent):
+        return "" if getattr(ent, "_ph_shown", False) else ent.get().strip()
+
+    def _commit_entry(self, ent):
+        """失焦 / 回车：文本真的变了才下发，避免每敲一个字就写配置。"""
+        if not self._built or self._loading:
+            return
+        key = getattr(ent, "_key", "")
+        if not key:
+            return
+        val = self._entry_value(ent)
+        if val == getattr(ent, "_last", None):
+            return
+        ent._last = val
+        self._emit(**{key: val})
+
+    def _set_entry(self, ent, value):
+        val = "" if value is None else str(value).strip()
+        try:
+            if ent is self.win.focus_get():
+                return  # 正在编辑：让用户输入的文字赢
+        except Exception:  # noqa: BLE001
+            pass
+        self._ph_hide(ent)
+        ent.delete(0, "end")
+        if val:
+            ent.insert(0, val)
+        else:
+            self._ph_show(ent)
+        ent._last = val
+
+    # ---------- 主体滚动 ----------
+    def _on_body_configure(self, _e=None):
+        try:
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except Exception:  # noqa: BLE001
+            return
+        self._queue_scrollbar()
+
+    def _on_canvas_configure(self, e):
+        try:
+            self.canvas.itemconfigure(self._body_win, width=e.width)
+        except Exception:  # noqa: BLE001
+            pass
+        self._queue_scrollbar()
+
+    def _queue_scrollbar(self):
+        if self._sb_pending:
+            return
+        self._sb_pending = True
+        try:
+            self.win.after_idle(self._update_scrollbar)
+        except Exception:  # noqa: BLE001
+            self._sb_pending = False
+
+    def _update_scrollbar(self):
+        """只有内容真的超过视口时才显示滚动条。"""
+        self._sb_pending = False
+        try:
+            need = self.body.winfo_reqheight() > self.canvas.winfo_height() + 2
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            if need and not self._sb_shown:
+                self.sb.pack(side="right", fill="y")
+                self._sb_shown = True
+            elif not need and self._sb_shown:
+                self.sb.pack_forget()
+                self._sb_shown = False
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_wheel(self, e):
+        try:
+            first, last = self.canvas.yview()
+            if first <= 0.0 and last >= 1.0:
+                return
+            self.canvas.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _fit_window(self):
+        """按内容长高，最多到屏幕高度，超出的部分滚动。"""
+        try:
+            self.win.update_idletasks()
+            content = self.body.winfo_reqheight()
+            chrome = self._wrap.winfo_reqheight() - self.canvas.winfo_reqheight()
+            need = chrome + content + 2 * self._pad
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            h = max(700, min(need, sh - 120))
+            self.win.geometry(f"{self._w}x{h}+{(sw - self._w) // 2}+{max(24, (sh - h) // 3)}")
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---------- Events ----------
     def _guard(self):
@@ -247,6 +498,43 @@ class Panel:
         code = dict(EXPORTS).get(self.exp_var.get(), "auto")
         self._emit(export_mode=code)
 
+    def _on_engine(self, _e=None):
+        self._emit(asr_engine=dict(ENGINES).get(self.engine_var.get(), "auto"))
+
+    def _on_device(self, _e=None):
+        self._emit(device=dict(DEVICES).get(self.dev_var.get(), "auto"))
+
+    def _on_mic_mode(self, _e=None):
+        self._emit(mic_mode=dict(MICS).get(self.mic_var.get(), "off"))
+        self._apply_mic_state()
+
+    def _on_mic_gain(self, v):
+        f = round(float(v), 1)
+        try:
+            if str(self.scale_mic.cget("state")) != "disabled":
+                self.scale_mic._val_label.config(text=f"{f:.1f}×")
+        except Exception:  # noqa: BLE001
+            pass
+        self._emit(mic_gain=f)
+
+    def _apply_mic_state(self):
+        """不录音时麦克风增益没有意义，置灰并显示「未启用」。"""
+        if not self._built:
+            return
+        on = dict(MICS).get(self.mic_var.get(), "off") != "off"
+        try:
+            self.scale_mic.config(state="normal" if on else "disabled")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if on:
+                g = float(self.scale_mic.get())
+                self.scale_mic._val_label.config(text=f"{g:.1f}×")
+            else:
+                self.scale_mic._val_label.config(text="未启用")
+        except Exception:  # noqa: BLE001
+            pass
+
     def _toggle_adjust(self):
         try:
             self.on_adjust()
@@ -275,6 +563,10 @@ class Panel:
             self.win.deiconify()
             self.win.lift()
             self.win.focus_force()
+            if not self._fitted:
+                # 隐藏状态下 winfo 量出来的尺寸偏小，第一次真正显示后再量一次
+                self._fitted = True
+                self.win.after(30, self._fit_window)
         except Exception:  # noqa: BLE001
             pass
 
@@ -419,6 +711,27 @@ class Panel:
             code = str(cfg.get("export_mode") or "auto")
             name = {v: k for k, v in EXPORTS}.get(code, EXPORTS[0][0])
             self.exp_var.set(name)
+        if "asr_engine" in cfg:
+            code = str(cfg.get("asr_engine") or "auto").lower()
+            self.engine_var.set({v: k for k, v in ENGINES}.get(code, ENGINES[0][0]))
+        if "device" in cfg:
+            code = str(cfg.get("device") or "auto").lower()
+            self.dev_var.set({v: k for k, v in DEVICES}.get(code, DEVICES[0][0]))
+        if "model_dir" in cfg:
+            self._set_entry(self.ent_model, cfg.get("model_dir"))
+        if "ollama_model" in cfg:
+            self._set_entry(self.ent_ollama, cfg.get("ollama_model"))
+        if "mic_mode" in cfg:
+            code = str(cfg.get("mic_mode") or "off").lower()
+            self.mic_var.set({v: k for k, v in MICS}.get(code, MICS[0][0]))
+        if "mic_gain" in cfg:
+            try:
+                g = max(0.5, min(3.0, float(cfg.get("mic_gain") or 1.0)))
+            except (TypeError, ValueError):
+                g = 1.0
+            self.scale_mic.set(g)
+            self.scale_mic._val_label.config(text=f"{g:.1f}×")
+        self._apply_mic_state()
 
     def _poll(self):
         try:
