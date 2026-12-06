@@ -142,6 +142,33 @@ Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable fro
 | `show_original` | `true` | legacy alias for `subtitle_mode`, kept in sync on save |
 | `save_transcript` / `save_subtitle_file` | `true` | write txt / srt+vtt |
 | `ask_keep_transcript` | `true` | ask on exit whether to keep this session's files |
+| `tick_ms` | `100` | how often the VAD looks at its buffer; lower = faster drafts, more CPU |
+| `partial_interval_s` | `0.30` | minimum gap between two drafts of the same sentence |
+| `partial_min_growth_ms` | `150` | new speech required between drafts, so a pause never re-recognises the same audio |
+| `min_partial_chars` | `4` | drafts shorter than this many characters stay off screen |
+
+### Draft subtitles
+
+While somebody is still talking the original line on screen is a **live draft**: roughly every
+0.3 s the unfinished sentence is recognised again and shown immediately instead of waiting for
+the pause.
+
+- **Confirmed text never goes backwards.** A draft is locked in by longest-common-prefix between
+  consecutive hypotheses; the confirmed part is drawn bright and only grows, rewrites happen in
+  the dim tail.
+- **200 ms of silence finalises** the sentence (`silence_ms`); that is when it is translated and
+  archived.
+- **Stale drafts are dropped**: the ASR queue keeps only the newest draft plus finals, so captions
+  never fall behind.
+- Drafts never enter the history lines, `subtitle.txt`, or `srt/vtt`; only finalised sentences do.
+- Cost: about three extra recognitions per second. Japanese/Chinese go through CPU sherpa
+  (30–120 ms per draft); `en/ko/auto` use Whisper on GPU with `beam_size=1` for drafts.
+- Cheaper CPU: raise `partial_interval_s` to `0.6`. Steadier drafts: `0.5`–`0.9`.
+
+> Whisper mode deliberately **does not** use the rolling "last few seconds only" window from
+> `docs/streaming-eval.zh-CN.md` (L1 / LocalAgreement-2): on truncated audio Whisper hallucinates,
+> and a hallucination that lands in the confirmed prefix can never be taken back — which breaks the
+> guarantee above. The full-utterance re-decode is paid for by the newest-only queue.
 
 ### Source-only mode (no translation at all)
 
@@ -239,7 +266,9 @@ lets clicks pass through.
 
 ## Known limitations
 
-- **Not truly streaming** — a sentence is recognized after `silence_ms` of silence, so the first word appears 0.5–0.8 s after the speaker stops. A LocalAgreement/AlignAtt style prefix would fix this and is the main piece of future work.
+- **Not word-level streaming** — the translation still arrives with the finalised sentence, so the
+  original text appears as a draft within ~0.3 s but the translation shows up after the pause. A
+  word-level AlignAtt-style decoder and incremental translation are the remaining pieces.
 - **Korean goes to Whisper** — SenseVoice inserts spurious spaces between Korean syllables on short VAD-cut segments, so the router falls back to Whisper for `ko`.
 - **Big download** — Whisper large-v3 alone is 2.9 GB and is nearly incompressible.
 - **Windows only** — WASAPI and the Win32 layered window are the whole design.

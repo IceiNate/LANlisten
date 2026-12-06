@@ -107,7 +107,17 @@ class Pipeline:
         self.on_seg = on_seg
 
         self.silence_ms = int(self.cfg.get("silence_ms") or SILENCE_MS)
-        self.seg = SileroSegmenter(silence_ms=self.silence_ms)
+        # Draft cadence (see config.py): 100 ms VAD tick + 0.3 s between drafts is the
+        # sweet spot measured on this machine, and it is what WhisperLiveKit/LiveCaptions use.
+        self.tick_ms = max(20, int(self.cfg.get("tick_ms") or 100))
+        self.partial_interval_s = max(0.1, float(self.cfg.get("partial_interval_s") or 0.30))
+        self.min_partial_chars = max(1, int(self.cfg.get("min_partial_chars") or MIN_PARTIAL_CHARS))
+        # A new draft also needs this much extra speech; on its own the time gap would
+        # re-run ASR on the same audio during quiet pauses (see partial_min_growth_ms).
+        self.partial_min_growth_s = max(0.02, float(self.cfg.get("partial_min_growth_ms") or 150) / 1000)
+        self.seg = SileroSegmenter(silence_ms=self.silence_ms, tick_ms=self.tick_ms,
+                                   partial_interval_s=self.partial_interval_s,
+                                   partial_min_growth_s=self.partial_min_growth_s)
         self.asr: Asr | None = None
         self.translator: Translator | None = None
         self.ctx = Ctx()
@@ -130,8 +140,9 @@ class Pipeline:
         # Completed translation of the previous sentence: keep showing it during partials so the box height doesn't jump
         self._last_out = ""; self._last_src = ""
         self._reused = 0
-        self.stats = {"seg": 0, "asr": [], "e2e": [], "mt": []}
+        self.stats = {"seg": 0, "asr": [], "e2e": [], "mt": [], "partial": [], "partial_gap": []}
         self.dropped = 0
+        self._last_partial_emit = 0.0
         self._stop = threading.Event()
         self._last_show = time.perf_counter()
         self._cleared = False
@@ -317,13 +328,44 @@ class Pipeline:
                 print(f"[ui] 识别语言 → {new}", flush=True)
         for k in ("font_scale", "bg_opacity", "width_ratio", "max_height_ratio",
                   "max_lines", "history_count", "show_original", "subtitle_mode",
-                  "export_mode", "anchor_x", "anchor_y", "idle_clear_s"):
+                  "export_mode", "anchor_x", "anchor_y", "idle_clear_s",
+                  "tick_ms", "partial_interval_s", "min_partial_chars", "partial_min_growth_ms",
+                  "hotwords", "replace_rules", "normalize_numbers", "ja_punctuate",
+                  "hotkeys", "obs_port", "mic_mode", "mic_device", "mic_gain",
+                  "target_langs", "asr_max_engines"):
             if k in patch and patch[k] is not None:
                 self.cfg[k] = patch[k]
         self.cfg["show_original"] = self.cfg.get("subtitle_mode", "both") in ("both", "orig")
+        # Draft cadence can be retuned live; no need to rebuild the segmenter
+        self.tick_ms = max(20, int(self.cfg.get("tick_ms") or 100))
+        self.partial_interval_s = max(0.1, float(self.cfg.get("partial_interval_s") or 0.30))
+        self.min_partial_chars = max(1, int(self.cfg.get("min_partial_chars") or MIN_PARTIAL_CHARS))
+        self.partial_min_growth_s = max(0.02, float(self.cfg.get("partial_min_growth_ms") or 150) / 1000)
+        self.seg.set_params(tick_ms=self.tick_ms, partial_interval_s=self.partial_interval_s,
+                            partial_min_growth_s=self.partial_min_growth_s)
         self.overlay.apply_cfg()
 
+    def _drop_pending_partials(self):
+        """Draft-first: when the ASR falls behind, stale drafts are worthless, keep only the newest."""
+        keep = []
+        while True:
+            try:
+                item = self.asr_q.get_nowait()
+            except queue.Empty:
+                break
+            if item[0] == "final":
+                keep.append(item)
+            else:
+                self.dropped += 1
+        for item in keep:
+            try:
+                self.asr_q.put_nowait(item)
+            except queue.Full:
+                pass
+
     def _submit(self, kind, audio):
+        if kind == "partial":
+            self._drop_pending_partials()
         try:
             self.asr_q.put_nowait((kind, audio, time.perf_counter()))
         except queue.Full:
@@ -365,7 +407,7 @@ class Pipeline:
         if kind == "partial":
             if text == self.last_partial_src or text == self.last_final_src:
                 return
-            if len(_norm(text)) < MIN_PARTIAL_CHARS:
+            if len(_norm(text)) < self.min_partial_chars:
                 return
             # Stable prefix: only the common prefix with the previous frame's hypothesis counts as confirmed.
             # The confirmed part only ever grows and is never rewritten; everything else may change each frame.
@@ -381,6 +423,12 @@ class Pipeline:
                            else self._last_out)
             self.overlay.set_subtitle(text, placeholder, provisional=True,
                                       committed_len=len(self._utt_committed))
+            # Cadence instrumentation: how often a new draft actually reaches the screen
+            now = time.perf_counter()
+            self.stats["partial"].append(res["ms"])
+            if self._last_partial_emit:
+                self.stats["partial_gap"].append(now - self._last_partial_emit)
+            self._last_partial_emit = now
             # Don't translate mid-sentence: saves tokens, keeps the translation stable, no latency cost
             if orig_only or not self.cfg.get("translate_partial", False):
                 return
@@ -641,6 +689,14 @@ class Pipeline:
               f"  ASR均值={np.mean(a) if a else 0:.0f}ms"
               f"  翻译均值={np.mean(m) if m else 0:.0f}ms"
               f"  端到端均值={np.mean(e) if e else 0:.0f}ms", flush=True)
+        gaps, pd = self.stats.get("partial_gap") or [], self.stats.get("partial") or []
+        if gaps:
+            def _pct(xs, q):
+                xs = sorted(xs)
+                return xs[min(len(xs) - 1, max(0, int(round(q * (len(xs) - 1)))))]
+            print(f"[app] 草稿更新间隔 n={len(gaps)}"
+                  f"  p50={_pct(gaps, 0.5) * 1000:.0f}ms  p95={_pct(gaps, 0.95) * 1000:.0f}ms"
+                  f"  草稿ASR均值={np.mean(pd):.0f}ms  max={max(pd):.0f}ms", flush=True)
 
 
 # ---------------- Process-level helpers ----------------

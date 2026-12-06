@@ -48,6 +48,19 @@ DEFAULTS = {
     "export_mode": "auto",
     # End-of-speech silence threshold: lower = subtitles appear sooner, but sentences split more easily
     "silence_ms": 200,
+    # --- draft (partial) subtitle cadence -----------------------------------
+    # How often the VAD looks at the buffer; 100 ms keeps the first draft snappy
+    # without making the VAD itself the bottleneck (20 ms frames -> 5 frames/tick).
+    "tick_ms": 100,
+    # Minimum gap between two draft updates of the same sentence (seconds).
+    # 0.30 s matches WhisperLiveKit / LiveCaptions defaults; raising it lowers ASR load.
+    "partial_interval_s": 0.30,
+    # A draft must contain at least this much *new* audio on top of `partial_interval_s`;
+    # otherwise a pause would keep re-sending the same text (150 ms ≈ one mora of speech).
+    "partial_min_growth_ms": 150,
+    # Drafts shorter than this many characters are dropped (counted after cleaning).
+    # Keeps 1~2 character noise from flashing on screen; 4 works for ja/zh/ko.
+    "min_partial_chars": 4,
     "capture_mode": "system",
     "target_process": "",
     "target_tree": True,

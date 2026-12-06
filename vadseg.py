@@ -24,8 +24,9 @@ class SileroSegmenter:
         max_seg_s: float = 10.5,
         min_seg_s: float = 0.80,
         preroll_ms: int = 160,
-        tick_ms: int = 150,
-        partial_interval_s: float = 0.9,
+        tick_ms: int = 100,
+        partial_interval_s: float = 0.30,
+        partial_min_growth_s: float = 0.15,
         vad_threshold: float = 0.42,
         energy_gate_db: float = -62.0,
     ):
@@ -36,7 +37,8 @@ class SileroSegmenter:
         self.min_seg = int(min_seg_s * SR)
         self.preroll = int(preroll_ms / 1000 * SR)
         self.tick_frames = max(1, int(tick_ms / 20))
-        self.partial_interval = partial_interval_s
+        self.partial_interval = float(partial_interval_s)
+        self.partial_min_growth = max(1, int(partial_min_growth_s * SR))
         self.energy_gate_db = energy_gate_db
         self.vopts = VadOptions(
             threshold=vad_threshold,
@@ -156,7 +158,13 @@ class SileroSegmenter:
             dur = end - self.utt_start
             if dur >= self.min_seg:
                 now = time.monotonic()
-                if now - self._last_partial_t >= self.partial_interval and dur - self._last_partial_len >= 1600:
+                # Interval so drafts don't hammer the ASR, growth so a pause doesn't
+                # re-recognise identical audio. Both must hold, but the tick that fires
+                # the draft is itself new audio: without the tick allowance a growth of
+                # exactly one tick (100 ms) would never clear a 150 ms rule and the draft
+                # would stall until two ticks (200 ms) had passed.
+                if (now - self._last_partial_t >= self.partial_interval
+                        and dur - self._last_partial_len >= self.partial_min_growth - 2 * FRAME):
                     self._last_partial_t = now
                     self._last_partial_len = dur
                     self.n_partial += 1
@@ -168,6 +176,17 @@ class SileroSegmenter:
             return None
         end = self.last_voiced if self.last_voiced is not None else self.total
         return self._cut(end)
+
+    def set_params(self, tick_ms: int | None = None,
+                   partial_interval_s: float | None = None,
+                   partial_min_growth_s: float | None = None):
+        """Adjust the draft-subtitle cadence without restarting the capture."""
+        if tick_ms is not None:
+            self.tick_frames = max(1, int(tick_ms / 20))
+        if partial_interval_s is not None:
+            self.partial_interval = max(0.05, float(partial_interval_s))
+        if partial_min_growth_s is not None:
+            self.partial_min_growth = max(1, int(partial_min_growth_s * SR))
 
     def reset(self):
         """Clear all state on pause/source switch so no half sentence carries over."""
