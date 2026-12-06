@@ -79,7 +79,7 @@ key 由 `mt.py::load_token` 读取：先看环境变量，再看 `~/.lanlisten/c
 
 `obs.py` 在 `http://127.0.0.1:8765/` 上提供字幕源，只绑 `127.0.0.1`（`ObsServer.__init__`，`host: str = "127.0.0.1"`），所以只有本机能访问，局域网上别的机器连不上。除此之外还有三道约束，避免它变成机器上的一个洞：
 
-- **每次读取都要 token。** token 首次运行时生成，存进 `settings.json`，之后每次启动沿用——你粘进 OBS 的地址重启后依然有效。完整地址形如 `http://127.0.0.1:8765/?token=…&show=partial&lang=both`，启动日志里会打印，托盘菜单「复制 OBS 源地址」也能拿到。不带 token、或 token 不对，读 `/state`、`/events` 一律返回 `403`。
+- **每次读取都要 token。** token 首次运行时生成，存进 `settings.json`，之后每次启动沿用——你粘进 OBS 的地址重启后依然有效。完整地址形如 `http://127.0.0.1:8765/?show=partial&lang=both&token=…`，托盘菜单「复制 OBS 源地址」能拿到；日志里只打掩码 `token=***`，如果两种复制方式都失败，会弹窗把地址显示出来而不是写进日志。不带 token、或 token 不对，读 `/state`、`/events` 一律返回 `403`。
 - **没有通配 CORS。** `Access-Control-Allow-Origin: *` 已移除，你浏览器里开着的网页无法跨源偷读实时字幕。
 - **校验 Host 头。** 只接受 `127.0.0.1`、`localhost`、`[::1]`，以此挡住 DNS rebinding——恶意域名没办法把自己解析到回环地址，再借你的浏览器读字幕。
 

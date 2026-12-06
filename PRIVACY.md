@@ -144,8 +144,10 @@ keep it from being a hole in the machine it runs on:
 - **A token on every read.** A token is generated on first run and kept in
   `settings.json`; later starts reuse it, so the address you pasted into OBS
   keeps working after a restart. The full address —
-  `http://127.0.0.1:8765/?token=…&show=partial&lang=both` — is written to the
-  startup log and available from the tray (**Copy OBS source URL**). A request
+  `http://127.0.0.1:8765/?token=…&show=partial&lang=both` — comes from the tray
+  (**Copy OBS source URL**). The startup log only shows it with the token masked as
+  `token=***`; if both clipboard paths fail, the address is shown in a dialog
+  instead of being written to the log. A request
   to `/state` or `/events` with no token, or the wrong one, gets `403`.
 - **No wildcard CORS.** `Access-Control-Allow-Origin: *` is gone, so a page open
   in your browser cannot read the live subtitles cross-origin.

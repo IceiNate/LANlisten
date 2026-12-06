@@ -295,7 +295,7 @@ class Pipeline:
                 except Exception as e:  # noqa: BLE001
                     print(f"[obs] 令牌保存失败: {e}", flush=True)
         if self.obs_server.running or self.obs_server.start():
-            print(f"[obs] 供 OBS 使用：{self.obs_server.url()}", flush=True)
+            print(f"[obs] 供 OBS 使用：{obs.mask_url(self.obs_server.url())}", flush=True)
         else:
             print("[obs] 字幕源未启动（端口都被占用？）", flush=True)
 
@@ -1367,7 +1367,22 @@ class App:
                 ok = True
             except Exception:  # noqa: BLE001
                 ok = False
-        print(f"[obs] OBS 浏览器源地址（已{'复制' if ok else '生成'}）：{url}", flush=True)
+        if not ok:
+            # 两条复制路径都断了。以前这里会退回「把整条地址打进日志」，
+            # 但日志里不该留明文令牌，所以改成开一个窗口让用户自己抄。
+            try:
+                import tkinter as tk
+                from tkinter import messagebox
+
+                r = tk.Tk()
+                r.withdraw()
+                messagebox.showinfo("OBS 源地址",
+                                    "自动复制失败，请手动抄下这个地址：\n\n" + url,
+                                    parent=r)
+                r.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        print(f"[obs] OBS 浏览器源地址（已{'复制' if ok else '生成'}）：{obs.mask_url(url)}", flush=True)
         if self.tray and ok:
             self.tray.notify(f"已复制 OBS 源地址：\n{url}")
 

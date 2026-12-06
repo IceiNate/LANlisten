@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import secrets
 import sys
 import threading
@@ -31,10 +32,20 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
-__all__ = ["ObsState", "ObsServer", "page"]
+__all__ = ["ObsState", "ObsServer", "page", "mask_url"]
 
 SHOWS = ("partial", "final")
 LANGS = ("orig", "trans", "both")
+
+
+def mask_url(url: str) -> str:
+    """日志专用：把地址里的令牌换成 ``***``。
+
+    令牌本身照样写进 ``settings.json``（否则重启后 OBS 里粘过的地址就失效了），
+    但日志文件比配置文件更容易被顺手带走——贴报错、发截图、整个目录拷走——
+    所以落盘的那份不留明文。真正可用的地址只走剪贴板和托盘通知。
+    """
+    return re.sub(r"(token=)[^&\s]+", r"\1***", url)
 
 
 # --------------------------------------------------------------------------- state
@@ -380,7 +391,7 @@ class ObsServer:
                 self._thread = threading.Thread(target=httpd.serve_forever,
                                                 name="obs-http", daemon=True)
                 self._thread.start()
-                print(f"[obs] 字幕源已就绪 {self.url()}", flush=True)
+                print(f"[obs] 字幕源已就绪 {mask_url(self.url())}", flush=True)
                 return True
             print(f"[obs] 端口 {self.want_port} 起 {self.tries} 个都不可用: {last}", flush=True)
             return False
