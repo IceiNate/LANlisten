@@ -832,6 +832,7 @@ class App:
         self.pipeline: Pipeline | None = None
         self.tray = None
         self.panel = None
+        self.hotkeys = None
         self._save_timer = None
         self._save_lock = threading.Lock()
 
@@ -1011,6 +1012,7 @@ class App:
                                  on_state=self.on_state, on_seg=self.on_seg)
         self.pipeline.boot(file_path=self.args.file, speed=self.args.speed)
         self.pipeline.exit_after_file = bool(self.args.file)
+        self._start_hotkeys()
 
         t0 = time.time()
         while not self.quit_evt.wait(0.2):
@@ -1022,6 +1024,46 @@ class App:
         print("[app] 正在退出…", flush=True)
         self.shutdown()
         return 0
+
+    # ---- Global hotkeys ----
+    def _start_hotkeys(self):
+        """Register the configured combos; a combo already taken by another app is only logged."""
+        try:
+            from hotkey import HotkeyManager
+        except Exception as e:  # noqa: BLE001
+            print(f"[hotkey] 模块不可用: {e}", flush=True)
+            return
+        m = HotkeyManager()
+        m.bind("pause", self._hk_pause)
+        m.bind("mode", self._hk_mode)
+        m.bind("hist", self.toggle_hist)
+        m.bind("clear", lambda: self.pipeline and self.pipeline.clear_subtitle())
+        m.bind("quit", lambda: self.quit_evt.set())
+        m.add_config(self.cfg.get("hotkeys"))
+        if not m._want:
+            return
+        self.hotkeys = m
+        if m.start(1.5):
+            print(f"[hotkey] 已注册: {', '.join(m.ok)}", flush=True)
+        for why in m.failed:
+            print(f"[hotkey] 未注册 {why}", flush=True)
+
+    def _hk_pause(self):
+        if not self.pipeline:
+            return
+        want = not self.pipeline.paused
+        self.pipeline.set_paused(want)
+        if self.tray:
+            self.tray.paused = want
+            self.tray.set_state("paused" if want else "running")
+        print(f"[hotkey] {'暂停' if want else '继续'}监听", flush=True)
+
+    def _hk_mode(self):
+        order = ("both", "orig", "trans")
+        cur = str(self.cfg.get("subtitle_mode") or "both")
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "both"
+        self.set_mode(nxt)
+        print(f"[hotkey] 显示模式 → {nxt}", flush=True)
 
     def _ask_keep_transcript(self):
         """Ask on exit whether to keep or delete this run's transcripts."""
@@ -1086,6 +1128,11 @@ class App:
                 self.tray.stop()
         except Exception as e:  # noqa: BLE001
             print(f"[app] tray: {e}", flush=True)
+        try:
+            if self.hotkeys:
+                self.hotkeys.stop()
+        except Exception:  # noqa: BLE001
+            pass
         self._ask_keep_transcript()
         self.save_now()
         print("[app] 已退出", flush=True)

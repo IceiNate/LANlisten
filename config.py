@@ -76,6 +76,16 @@ DEFAULTS = {
     # Japanese has no spaces and the local models return almost no punctuation:
     # add a trailing 。 and a comma after a leading conjunction (しかし、…).
     "ja_punctuate": True,
+    # --- global hotkeys (see hotkey.py) --------------------------------------
+    # spec -> action; actions: pause / mode / hist / clear / quit.
+    # Empty = no hotkeys. A combo needs at least one of ctrl/alt/shift/win.
+    "hotkeys": {
+        "ctrl+alt+p": "pause",     # 暂停 / 继续监听
+        "ctrl+alt+o": "mode",      # 原文+译文 → 仅原文 → 仅译文
+        "ctrl+alt+h": "hist",      # 历史字幕开 / 关
+        "ctrl+alt+c": "clear",     # 清掉当前字幕
+        "ctrl+alt+q": "quit",      # 退出
+    },
     "capture_mode": "system",
     "target_process": "",
     "target_tree": True,
