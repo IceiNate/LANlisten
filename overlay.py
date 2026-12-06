@@ -363,6 +363,7 @@ class SubtitleOverlay:
 
         self.hwnd = None
         self._thread: threading.Thread | None = None
+        self._thread_ident: int | None = None
         self._ready = threading.Event()
         self._wndproc_ref = None
         self._dib = None
@@ -590,6 +591,7 @@ class SubtitleOverlay:
             user32.PostMessageW(self.hwnd, WM_APP_RENDER, 0, 0)
 
     def _run(self):
+        self._thread_ident = threading.get_ident()
         hinst = kernel32.GetModuleHandleW(None)
         cls = "LANlistenOverlay"
         self._wndproc_ref = WNDPROC(self._wndproc)
@@ -615,7 +617,10 @@ class SubtitleOverlay:
             self._ready.set()
             return
 
-        self._create_dib(16, 16)
+        try:
+            self._create_dib(16, 16)
+        except OSError as exc:
+            print(f"[overlay] 初始化离屏位图失败: {exc}", flush=True)
         self._ready.set()
 
         msg = wt.MSG()
@@ -674,12 +679,13 @@ class SubtitleOverlay:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _create_dib(self, w: int, h: int):
-        if self._dib:
-            gdi32.DeleteObject(self._dib)
-            self._dib = None
-        if self._memdc:
-            gdi32.DeleteDC(self._memdc)
-        self._memdc = gdi32.CreateCompatibleDC(None)
+        """Build the new memory DC and DIB section first, retire the old pair last.
+
+        The old bitmap must never be deleted while it is still the DC's selected
+        object: creating the replacement up front and deleting the old DC (which
+        deselects the old bitmap) before DeleteObject keeps GDI's bookkeeping sane
+        even when a repaint is already in flight.
+        """
         bmi = BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = w
@@ -688,12 +694,44 @@ class SubtitleOverlay:
         bmi.bmiHeader.biBitCount = 32
         bmi.bmiHeader.biCompression = BI_RGB
         bits = ctypes.c_void_p()
-        self._dib = gdi32.CreateDIBSection(
-            self._memdc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0
-        )
-        self._dib_bits = bits
-        gdi32.SelectObject(self._memdc, self._dib)
+        memdc = gdi32.CreateCompatibleDC(None)
+        dib = gdi32.CreateDIBSection(
+            memdc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0
+        ) if memdc else None
+        if not (memdc and dib and bits):
+            if dib:
+                gdi32.DeleteObject(dib)
+            if memdc:
+                gdi32.DeleteDC(memdc)
+            raise OSError(f"离屏位图创建失败 {w}x{h}")
+
+        gdi32.SelectObject(memdc, dib)
+        old_dc, old_dib = self._memdc, self._dib
+        self._memdc, self._dib, self._dib_bits = memdc, dib, bits
         self._img_size = (w, h)
+        if old_dc:
+            gdi32.DeleteDC(old_dc)      # deselects old_dib
+        if old_dib:
+            gdi32.DeleteObject(old_dib)
+
+    def _drop_dib(self):
+        """Forget the off-screen bitmap; the next paint rebuilds it from scratch."""
+        dc, dib = self._memdc, self._dib
+        self._memdc = None
+        self._dib = None
+        self._dib_bits = None
+        self._img_size = (1, 1)
+        if dc:
+            gdi32.DeleteDC(dc)
+        if dib:
+            gdi32.DeleteObject(dib)
+
+    def _note_render_error(self, exc: BaseException):
+        now = time.monotonic()
+        if now - getattr(self, "_last_render_err", -1e9) < 5.0:
+            return
+        self._last_render_err = now
+        print(f"[overlay] 渲染异常，已重建离屏位图: {type(exc).__name__}: {exc}", flush=True)
 
     # ---------- Rendering ----------
     def _base_px(self):
@@ -886,8 +924,28 @@ class SubtitleOverlay:
         return Image.alpha_composite(img, ov)
 
     def _render(self):
+        # Every GDI call (CreateDIBSection / memmove into the DIB / UpdateLayeredWindow)
+        # has to happen on the thread that owns the window. Callers on the ASR thread
+        # used to paint inline, which is how a repaint could write into a bitmap that
+        # the window thread had just freed ("access violation writing 0x...").
+        tid = self._thread_ident
+        if tid is not None and threading.get_ident() != tid:
+            self._poke()
+            return
         with self._rlock:
-            self._render_locked()
+            try:
+                self._render_locked()
+            except OSError as exc:
+                # Never leave the overlay wedged: drop the broken GDI pair and repaint
+                # once. If that fails too, the next change will simply try again.
+                self._drop_dib()
+                self._composed = None
+                self._dirty = True
+                self._note_render_error(exc)
+                try:
+                    self._render_locked()
+                except OSError as exc2:
+                    self._note_render_error(exc2)
 
     def _render_locked(self):
         if not self.hwnd:
