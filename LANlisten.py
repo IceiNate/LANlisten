@@ -38,7 +38,7 @@ _safe_stdio()
 
 import config as C
 from asr_router import AsrRouter
-from capture import LoopbackCapture, list_loopback_devices
+from capture import LoopbackCapture, list_loopback_devices, list_mic_devices
 from hot import Replacer
 from norm import apply as tidy_text
 from mt import Ctx, LocalTranslator, clean_out, is_junk, load_token, make_translator
@@ -295,9 +295,17 @@ class Pipeline:
                     tree=bool(self.cfg.get("target_tree", True)),
                 )
                 cap.device_name = f"进程 {target} (pid={pid})"
+                if str(self.cfg.get("mic_mode") or "off") != "off":
+                    print("[boot] 进程级捕获不支持混入麦克风，已忽略 mic_mode", flush=True)
                 return cap
+        mic_mode = str(self.cfg.get("mic_mode") or "off").lower()
+        if mic_mode not in ("off", "mix", "only"):
+            mic_mode = "off"
         return LoopbackCapture(device_name=self.cfg.get("device"),
-                               on_frame=self._on_frame, verbose=False)
+                               on_frame=self._on_frame, verbose=False,
+                               mic_mode=mic_mode,
+                               mic_device=self.cfg.get("mic_device") or None,
+                               mic_gain=self.cfg.get("mic_gain") or 1.0)
 
     def _start_file(self, path: str, speed: float = 1.0):
         import soundfile as sf
@@ -1247,6 +1255,9 @@ def main(argv=None) -> int:
     ap.add_argument("--list", action="store_true", help="列出可采集的回环设备")
     ap.add_argument("--device", default=None)
     ap.add_argument("--process", default=None, help="只抓这个进程的声音（exe 名或 pid）")
+    ap.add_argument("--mic", default=None, choices=["off", "mix", "only"],
+                    help="麦克风：off 只抓系统声音 / mix 系统声音+麦克风 / only 只听麦克风")
+    ap.add_argument("--mic-device", default=None, help="麦克风名字片段或设备 id")
     ap.add_argument("--model", action="append", default=None)
     ap.add_argument("--file", default=None, help="用音频文件代替系统声音（调试）")
     ap.add_argument("--speed", type=float, default=1.0)
@@ -1255,7 +1266,11 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     if args.list:
+        print("回环设备:")
         for d in list_loopback_devices():
+            print(" ", d)
+        print("麦克风:")
+        for d in list_mic_devices():
             print(" ", d)
         return 0
 
@@ -1287,6 +1302,10 @@ def main(argv=None) -> int:
     if args.process:
         cfg["capture_mode"] = "process"
         cfg["target_process"] = args.process
+    if args.mic:
+        cfg["mic_mode"] = args.mic
+    if args.mic_device:
+        cfg["mic_device"] = args.mic_device
     if args.model:
         cfg["models"] = args.model
 

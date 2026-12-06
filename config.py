@@ -94,6 +94,14 @@ DEFAULTS = {
     "capture_mode": "system",
     "target_process": "",
     "target_tree": True,
+    # --- microphone ---------------------------------------------------------
+    # "off" = system sound only, "mix" = system sound + mic summed, "only" = mic only.
+    # Mixing is soft-limited in capture._MixBus so a loud stream cannot clip your voice out.
+    "mic_mode": "off",
+    # Name fragment or device id of the microphone; empty = system default
+    "mic_device": "",
+    # Microphone gain before mixing (1.0 = unity); raise it if your voice sits too low
+    "mic_gain": 1.0,
     "asr_engine": "auto",
     # Translation backend: "local" = Ollama on this machine (fast, offline),
     # "cloud" = any Anthropic-Messages-compatible endpoint you configure below.

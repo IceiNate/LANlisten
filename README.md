@@ -109,6 +109,8 @@ python LANlisten.py --orig-only     # original text only (subtitle_mode=orig)
 python LANlisten.py --max-lines 6   # up to 6 wrapped lines per block (1-12)
 python LANlisten.py --export orig   # archive source text only (auto/both/orig/trans)
 python LANlisten.py --process PotPlayerMini64.exe   # one app only
+python LANlisten.py --mic mix                        # system audio + microphone together
+python LANlisten.py --mic only --mic-device "Headset"  # microphone only
 python LANlisten.py --file sample.wav               # test with a file
 python LANlisten.py --list          # list loopback devices
 ```
@@ -149,6 +151,9 @@ Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable fro
 | `min_partial_chars` | `4` | drafts shorter than this many characters stay off screen |
 | `obs_source` | `true` | serve the local OBS subtitle page (`obs.py`); off = no port is bound |
 | `obs_port` | `8765` | port for that page; if it is taken the server slides to the next free one |
+| `mic_mode` | `off` | microphone: `off` system audio only / `mix` system audio + mic summed / `only` mic only |
+| `mic_device` | `""` | name fragment or device id; empty = system default microphone |
+| `mic_gain` | `1.0` | microphone gain applied before mixing; raise it if your voice sits too low |
 | `normalize_numbers` | `true` | write numbers as digits in zh/ja: `三千五百` → `3500`, `百分之三十` → `30%` |
 | `ja_punctuate` | `true` | add `、` and `。` to Japanese output that arrives without punctuation |
 | `hotword_fuzzy` | `true` | repair near-miss readings of hotwords by similarity, keeping trailing particles |
@@ -284,6 +289,29 @@ If instead you want *bilingual on screen but source-only on disk*, keep the disp
 | orig | auto (default) | source-only overlay, source-only archive, **translator never runs** |
 | both | orig | bilingual overlay, source-only archive |
 | both | trans | bilingual overlay, translation-only archive |
+
+### Microphone + system audio
+
+`mic_mode` defaults to `off`, i.e. system audio only, exactly as before. To caption **your own
+voice** too — co-op commentary, reading along with a video, a meeting where both sides matter:
+
+| `mic_mode` | Captures | Good for |
+|---|---|---|
+| `off` | system audio only | watching streams, films (default) |
+| `mix` | system audio + microphone, summed per frame | narrating over a video |
+| `only` | microphone only | pure dictation / recording |
+
+- The two sources are **summed frame by frame** after each is resampled to 16 kHz, so nothing is
+  dropped the way a naive concatenation would.
+- Summing can exceed 1.0 and clip (audible crackle, worse ASR), so the mix goes through a
+  **soft limiter**: untouched below 0.55, smoothly compressed toward 0.98 above it.
+- A slow or missing microphone **never stalls the captions**: system audio is the clock and the
+  missing mic samples are zero padded; in `only` mode the microphone becomes the clock instead.
+- `mic_device` takes a name fragment (`--list` now prints loopback devices *and* microphones);
+  leave it empty for the system default.
+- `mic_gain` scales the microphone only, never the system audio.
+- Limitation: with `capture_mode: "process"` (single-app capture) the microphone cannot be mixed
+  in; the setting is ignored and logged, because process capture uses a different API.
 
 ### Subtitle files
 
