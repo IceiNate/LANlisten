@@ -55,6 +55,8 @@ class Panel:
         self._w = 380
         self._pad = 20
         self._loading = False
+        self._ui = False           # 这一次控件回调来自真实用户操作
+        self._mode_sent = "both"   # 上一次真正下发的显示模式
         self._built = False
         self._thread = None
 
@@ -179,10 +181,12 @@ class Panel:
                  font=("Microsoft YaHei UI", 9)).pack(side="left")
         self.mode_var = tk.StringVar(value="both")
         for text, val in (("原文 + 译文", "both"), ("仅原文", "orig"), ("仅译文", "trans")):
-            tk.Radiobutton(row, text=text, value=val, variable=self.mode_var,
-                           command=self._on_mode, bg=BG, fg=FG, selectcolor=CARD,
-                           activebackground=BG, activeforeground=FG,
-                           font=("Microsoft YaHei UI", 9), anchor="w").pack(side="left")
+            rb = tk.Radiobutton(row, text=text, value=val, variable=self.mode_var,
+                                command=self._on_mode, bg=BG, fg=FG, selectcolor=CARD,
+                                activebackground=BG, activeforeground=FG,
+                                font=("Microsoft YaHei UI", 9), anchor="w")
+            rb.bind("<Button-1>", self._touch, add="+")
+            rb.pack(side="left")
 
         # What gets written to transcript.txt / .srt / live.html ("auto" follows the mode above)
         row = tk.Frame(wrap, bg=BG)
@@ -454,12 +458,20 @@ class Panel:
         return self._loading
 
     def _emit(self, **patch):
-        if self._loading:
+        # 只有用户真的动了控件才下发：程序内部的重填（sync）也会触发控件的
+        # command，这里放行一次就被当成用户选择写回配置（见 _touch）。
+        if self._loading or not self._ui:
             return
+        self._ui = False
         try:
             self.on_change(patch)
         except Exception:  # noqa: BLE001
             pass
+
+    def _touch(self, _e=None):
+        """绑定在控件上：真实点击/滑动时才把 _ui 置真，随后那次 _emit 才放行。"""
+        if not self._loading:
+            self._ui = True
 
     def _on_lang(self, _e=None):
         name = self.lang_var.get()
@@ -492,7 +504,12 @@ class Panel:
         self._emit(max_lines=i)
 
     def _on_mode(self):
-        self._emit(subtitle_mode=str(self.mode_var.get()))
+        # 下拉框没有 checked 状态：重填时也会回调，值没变就不下发
+        mode = str(self.mode_var.get())
+        if mode == self._mode_sent:
+            return
+        self._mode_sent = mode
+        self._emit(subtitle_mode=mode)
 
     def _on_export(self, _e=None):
         code = dict(EXPORTS).get(self.exp_var.get(), "auto")
@@ -704,9 +721,10 @@ class Panel:
             self.scale_lines._val_label.config(text=f"{n} 行")
         if "subtitle_mode" in cfg:
             m = str(cfg.get("subtitle_mode") or "both")
-            self.mode_var.set(m if m in ("both", "orig", "trans") else "both")
+            self._mode_sent = m if m in ("both", "orig", "trans") else "both"
         elif "show_original" in cfg:
-            self.mode_var.set("both" if cfg.get("show_original", True) else "trans")
+            self._mode_sent = "both" if cfg.get("show_original", True) else "trans"
+        self.mode_var.set(self._mode_sent)
         if "export_mode" in cfg:
             code = str(cfg.get("export_mode") or "auto")
             name = {v: k for k, v in EXPORTS}.get(code, EXPORTS[0][0])

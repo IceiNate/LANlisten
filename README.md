@@ -130,6 +130,8 @@ URL** for streamers, and **清空日志** (Clear log) to empty `LANlisten.log`.
 
 Settings live in `%APPDATA%\LANlisten\settings.json`. Everything is editable from the tray panel too.
 
+Every control in the settings panel only writes to `settings.json` when you actually touch it. Refills the program triggers itself — switching the display mode from the tray, editing hotwords, changing the history line count, all of which redraw the panel's widgets — are no longer mistaken for your choice. Before, that step could quietly turn `both` into `orig`, and the subtitle bar then showed only the original text.
+
 | Key | Default | Meaning |
 |---|---|---|
 | `lang` | `auto` | `auto`, `ja`, `en`, `ko`, `zh`, `yue` |
