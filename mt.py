@@ -165,6 +165,7 @@ class Translator:
         timeout: float = 20.0,
         max_tokens: int = 320,
         base: str = "",
+        send_context: bool = True,
     ):
         self.token = token
         self.models = list(models or DEFAULT_MODELS)
@@ -172,6 +173,8 @@ class Translator:
         self.timeout = timeout
         self.max_tokens = max_tokens
         self.base = (base or DEFAULT_BASE).rstrip("/")
+        # 是否把前面几句的原文+译文作为参考发给云端（config: mt_send_context）
+        self.send_context = bool(send_context)
         self._client: httpx.AsyncClient | None = None
         self.dead: set[str] = set()
         self.stats = {"ok": 0, "fail": 0, "ms": 0.0}
@@ -202,7 +205,8 @@ class Translator:
             "thinking": {"type": "disabled"},
             "system": system_prompt(tgt),
             "messages": [{"role": "user",
-                          "content": build_user_content(text, lang, ctx, tgt)}],
+                          "content": build_user_content(text, lang, ctx, tgt,
+                                                        self.send_context)}],
         }
 
     def _pick_models(self) -> list[str]:
@@ -252,8 +256,14 @@ class Translator:
 
 
 def build_user_content(text: str, lang: str, ctx: Ctx | None,
-                       targets: list[str] | None = None) -> str:
-    """User message format shared by the cloud and local backends."""
+                       targets: list[str] | None = None,
+                       send_context: bool = True) -> str:
+    """User message format shared by the cloud and local backends.
+
+    ``send_context=False`` drops the previous sentences entirely: they are what leaves
+    the machine (or reaches the local model) besides the line being translated, so
+    users who do not want earlier dialogue sent can turn them off in settings.
+    """
     parts = [f"【源语言】{LANG_NAME.get(lang, lang)}"]
     tgt = list(targets or [])
     if len(tgt) > 1:
@@ -263,7 +273,7 @@ def build_user_content(text: str, lang: str, ctx: Ctx | None,
         parts.append("【输出格式】每行 `语言代码: 译文`，不要输出其它任何内容\n" + sample)
     elif len(tgt) == 1 and tgt[0] != "zh":
         parts.append(f"【目标语言】{LANG_NAME.get(tgt[0], tgt[0])}")
-    if ctx and ctx.pairs:
+    if send_context and ctx and ctx.pairs:
         ref = "\n".join(f"{s} => {d}" for s, d in ctx.pairs)
         parts.append("【参考译名（仅供术语一致，不要翻译这些行）】\n" + ref)
     parts.append("【待译台词】\n" + (text or "").strip())
@@ -359,15 +369,24 @@ class LocalTranslator:
         keep_alive: str = OLLAMA_KEEP_ALIVE,
         timeout: float = 120.0,
         max_tokens: int = 160,
-        num_ctx: int = 2048,
+        num_ctx: int = 0,
         autostart: bool = True,
+        send_context: bool = True,
     ):
         self.model = model
         self.base = base.rstrip("/")
         self.keep_alive = keep_alive
         self.timeout = timeout
         self.max_tokens = max_tokens
-        self.num_ctx = num_ctx
+        # 0 = 不发送 num_ctx，沿用 Ollama 常驻实例的默认值（见 config.ollama_num_ctx）
+        try:
+            self.num_ctx = max(0, int(num_ctx or 0))
+        except (TypeError, ValueError):
+            self.num_ctx = 0
+        # 是否把前面几句的原文+译文放进 prompt（config: mt_send_context）
+        self.send_context = bool(send_context)
+        # 只在第一次真正发请求时说明上下文设置，方便日后排查「模型重载」
+        self._ctx_logged = False
         self._warned_reload = False
         self.autostart = autostart
         # True once this run actually had the model answering; only then is it worth asking
@@ -389,6 +408,24 @@ class LocalTranslator:
         if self._client:
             await self._client.aclose()
 
+    # -------- ollama options --------
+    def _ctx_options(self) -> dict:
+        """``num_ctx`` 选项：0 表示不覆盖，交给 Ollama 的常驻实例自己决定。
+
+        发送一个与常驻实例不同的 num_ctx，Ollama 会把模型卸载再按新长度重载，
+        实测 37~85 秒，而这一句只值 1~2 秒。预热与正式请求必须共用这里，
+        否则预热用一个值、请求用另一个值，照样每句重载。
+        """
+        return {"num_ctx": self.num_ctx} if self.num_ctx else {}
+
+    def _log_ctx_once(self) -> None:
+        """第一次真正发请求时说明上下文设置与模型名（排查重载的唯一线索）。"""
+        if self._ctx_logged:
+            return
+        self._ctx_logged = True
+        shown = self.num_ctx if self.num_ctx else "默认"
+        print(f"[mt] ollama 上下文 num_ctx={shown}，模型 {self.model}", flush=True)
+
     # -------- warm-up --------
     async def warm(self) -> tuple[bool, str]:
         """Warm the model and system prompt into VRAM; returns (ok, detail)."""
@@ -397,6 +434,7 @@ class LocalTranslator:
             ok = await asyncio.to_thread(ensure_ollama, self.base, 30.0, self.autostart)
             if not ok:
                 return False, "ollama 不可用"
+        self._log_ctx_once()
         try:
             r = await self._client.post(
                 self.base + "/api/generate",
@@ -406,7 +444,7 @@ class LocalTranslator:
                     "system": SYSTEM,
                     "stream": False,
                     "keep_alive": self.keep_alive,
-                    "options": {"num_predict": 1, "temperature": 0, "num_ctx": self.num_ctx},
+                    "options": {"num_predict": 1, "temperature": 0, **self._ctx_options()},
                 },
             )
         except Exception as e:  # noqa: BLE001
@@ -446,15 +484,16 @@ class LocalTranslator:
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt(tgt)},
-                {"role": "user", "content": build_user_content(text, lang, ctx, tgt)},
+                {"role": "user", "content": build_user_content(text, lang, ctx, tgt,
+                                                               self.send_context)},
             ],
             "stream": False,
             "keep_alive": self.keep_alive,
             "options": {
                 "temperature": 0,
                 "num_predict": self.max_tokens * max(1, len(tgt)),
-                "num_ctx": self.num_ctx,
                 "repeat_penalty": 1.05,
+                **self._ctx_options(),
             },
         }
         if think is not None:
@@ -468,6 +507,7 @@ class LocalTranslator:
             return None
         tgt = list(targets or [])
         url = self.base + "/api/chat"
+        self._log_ctx_once()
         # Always disable thinking first: with it on, all 200 tokens go to thinking,
         # which yields empty content and runs 10x slower. Drop the field for old ollama.
         for attempt, think in enumerate((False, None)):
@@ -567,22 +607,26 @@ def make_translator(cfg: dict, token: str):
     backend = str(cfg.get("mt_backend") or "local").lower()
     models = cfg.get("cloud_models") or cfg.get("models") or None
     base = cfg.get("cloud_base") or DEFAULT_BASE
+    # 上一两句作为参考是否随请求发出（隐私开关）；本地与云端各自持有同一份设置
+    send_context = bool(cfg.get("mt_send_context", True))
     if backend == "cloud":
         if not (token and base):
             raise RuntimeError(
                 "cloud backend needs cloud_base + a token "
                 "(env var named by cloud_token_env)"
             )
-        return Translator(token, models=models, base=base)
+        return Translator(token, models=models, base=base, send_context=send_context)
     local = LocalTranslator(
         model=cfg.get("ollama_model") or OLLAMA_MODEL,
         base=cfg.get("ollama_base") or OLLAMA_BASE,
         keep_alive=cfg.get("ollama_keep_alive") or OLLAMA_KEEP_ALIVE,
-        num_ctx=int(cfg.get("ollama_num_ctx") or 2048),
+        num_ctx=int(cfg.get("ollama_num_ctx") or 0),
         autostart=bool(cfg.get("ollama_autostart", True)),
+        send_context=send_context,
     )
     if cfg.get("mt_fallback_cloud", True) and token and base:
-        return FallbackTranslator(local, Translator(token, models=models, base=base))
+        return FallbackTranslator(local, Translator(token, models=models, base=base,
+                                                    send_context=send_context))
     return local
 
 
