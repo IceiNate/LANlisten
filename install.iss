@@ -34,7 +34,14 @@ DiskSpanning=yes
 DiskSliceSize=4200000000
 
 [Languages]
+; The Chinese translation ships inside Inno Setup itself, but the CI runner installs
+; the English-only build.  Use the compiler copy when present, otherwise the vendored
+; copy in assets\ (same file, redistribution allowed by the Inno Setup license).
+#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#else
+Name: "chinesesimp"; MessagesFile: "assets\ChineseSimplified.isl"
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"; Flags: checkedonce

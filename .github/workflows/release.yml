@@ -137,11 +137,20 @@ jobs:
         env:
           LANLISTEN_VERSION: ${{ steps.release_ref.outputs.version }}
         run: |
+          # $ErrorActionPreference does not stop on a non-zero native exit code, so
+          # every python call is checked explicitly: a failed ISCC compile must not
+          # fall through to the asset check with a half-written release folder.
           $ErrorActionPreference = 'Stop'
+          function Assert-StepExit([string] $label) {
+            if ($LASTEXITCODE -ne 0) { throw "$label failed with exit code $LASTEXITCODE" }
+          }
           if (-not $env:ISCC_PATH) { throw 'ISCC_PATH was not resolved.' }
           python scripts/build_release.py --version "$env:LANLISTEN_VERSION" --installer --iscc "$env:ISCC_PATH"
+          Assert-StepExit 'build_release.py'
           python scripts/check_dist.py release --installer --version "$env:LANLISTEN_VERSION"
+          Assert-StepExit 'check_dist.py'
           python scripts/smoke_portable.py release
+          Assert-StepExit 'smoke_portable.py'
 
       - name: Confirm expected assets and checksums before publication
         id: assets

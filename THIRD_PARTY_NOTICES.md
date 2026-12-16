@@ -223,6 +223,18 @@ How that maps onto this application:
 - [ ] Note: `av` (PyAV) was removed from `requirements.txt` and the spec on
       2026-12-06, so no PyAV or FFmpeg binaries are redistributed any more.
 
+## Build-time tool: Inno Setup and its Chinese translation
+
+`assets\ChineseSimplified.isl` is the Chinese Simplified translation file taken
+unmodified from Inno Setup 6 (Inno Setup License, Copyright (C) 1997-2026
+Jordan Russell; portions Copyright (C) 2000-2026 Martijn Laan). The license permits
+redistribution as long as the copyright notices stay in place, which the file header
+does. It is build input only, compiled into the Setup wizard strings; it is not
+shipped as application code. `install.iss` prefers
+`compiler:Languages\ChineseSimplified.isl` when the local Inno Setup install already
+carries the translation and falls back to this vendored copy otherwise, because the
+CI runner installs the English-only Inno Setup build.
+
 ## Reporting
 
 If you believe a component is missing from this file or is listed with the wrong
