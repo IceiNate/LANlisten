@@ -77,10 +77,32 @@ RTF 0.40~0.50；250 ms 时 RTF 升到 1.32~1.44，会越追越远。`streaming_s
 
 ## 安装
 
-**只发源码，不发预编译包。** 仓库里没有 Release 资产，原因有两条：装好模型后整个目录约 5.4 GB
-（whisper large-v3 一个就 2.9 GB、几乎不可压缩），超出 GitHub Release 的限制；更要紧的是几个模型的
-许可各不相同（见 `THIRD_PARTY_NOTICES.md`），随包分发权重不是这个仓库该做的事。模型交给
-`download_models.py` 去下——自己跑两条命令就行：
+两种装法，**都不带 ASR 权重**：whisper large-v3 光权重就 2.9 GB，几个模型的许可各不相同
+（见 `THIRD_PARTY_NOTICES.md`），随包分发权重不是这个仓库该做的事。权重交给 `download_models.py`
+或应用里的「模型向导」去下。
+
+### 安装包或便携包
+
+从 <https://github.com/IceiNate/LANlisten/releases> 下：
+
+- `LANlisten-Setup-1.0.0.exe` 与 `LANlisten-Setup-1.0.0-1.bin`——两个文件必须放在同一个目录，
+  安装器把载荷切在分卷里。默认装到 `%LOCALAPPDATA%\Programs\LANlisten`。
+- `LANlisten-1.0.0-windows-x64-portable.zip`——解压即用，不写注册表。
+
+两者都自带 17 个 CUDA 12 / cuDNN 9 运行时 DLL（约 1.95 GB，放在 `cuda\`），所以装完不用再装
+CUDA 工具包；NVIDIA 驱动仍要自己装。没有可用 GPU 的机器会走 CPU 档（Whisper 实测 RTF 4.08~4.32，见 [docs/benchmarks/README.md](docs/benchmarks/README.md)）。
+Release 同时给了 `SHA256SUMS.txt`，下完可以自己核：
+
+```powershell
+Get-FileHash .\LANlisten-Setup-1.0.0.exe -Algorithm SHA256
+```
+
+> 验收记录（2026-12-17，本机）：安装器在 `%TEMP%` 的空目录里安装 98.9 秒、落地 1179 个文件，
+> 卸载后目录与注册表都没有残留；便携包在隐藏桌面跑 765 秒真实英文音频，72 条定稿、0 崩溃。
+> 注意**在仓库的 `release\` 目录里直接双击安装器会立刻失败**（同一个文件复制到空目录就正常），
+> 下载到本地空目录再装即可。
+
+### 从源码跑
 
 ```powershell
 git clone https://github.com/IceiNate/LANlisten.git

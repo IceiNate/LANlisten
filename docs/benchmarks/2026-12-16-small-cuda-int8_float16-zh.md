@@ -9,11 +9,11 @@
 
 | path | wall s | decode RTF | first text (audio/wall) | final (audio/wall) | CER/WER | text |
 |---|---:|---:|---:|---:|---:|---|
-| cuda/int8_float16 | 1.440 | 0.257 | 0.60s / 0.096s | 5.59s / 1.440s | 0.000 | `寮€鏀炬椂闂存棭涓?鐐硅嚦涓嬪崍5鐐广€俙 |
+| `开放时间早上9点至下午5点。` |
 
 ## Authoritative offline decode
 
-- cuda/int8_float16: 0.371s, 0.154 CER/WER, `寮€鏀炬椂闂存棭涓婁節鐐硅嚦涓嬪崍浜旂偣銆俙
+, `开放时间早上九点至下午五点。`
 
 ## Text agreement with the authoritative decode
 

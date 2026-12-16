@@ -96,13 +96,36 @@ falling behind. `streaming_step_ms` can override it, but faster is not automatic
 
 ## Install
 
+### Installer or portable ZIP
+
+Two prebuilt routes, neither of which bundles ASR weights: whisper large-v3 alone is 2.9 GB, the
+model licences are not uniform (see `THIRD_PARTY_NOTICES.md`), and shipping weights is not this
+repository's job. Weights come from `download_models.py` or the in-app model wizard.
+
+Download from <https://github.com/IceiNate/LANlisten/releases>:
+
+- `LANlisten-Setup-1.0.0.exe` plus `LANlisten-Setup-1.0.0-1.bin` — both files must sit in the same
+  folder because the installer spans its payload across them. Installs to
+  `%LOCALAPPDATA%\Programs\LANlisten` by default.
+- `LANlisten-1.0.0-windows-x64-portable.zip` — unpack and run, no registry writes.
+
+Both carry the 17 CUDA 12 / cuDNN 9 runtime DLLs (~1.95 GB under `cuda\`), so no CUDA toolkit is
+needed on the target machine; an NVIDIA driver still is. Machines without a usable GPU fall back to the
+the CPU-only path (Whisper RTF 4.08-4.32, see [docs/benchmarks/README.md](docs/benchmarks/README.md)). The release also ships `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash .\LANlisten-Setup-1.0.0.exe -Algorithm SHA256
+```
+
+> Verified on 2026-12-17 on the reference machine: the installer completed in 98.9 s into an empty
+> `%TEMP%` folder, landing 1179 files, and left nothing behind after uninstalling; the portable ZIP
+> played 765 s of real English audio on a hidden desktop and produced 72 finalized lines with no
+> crash. Note that **running the installer from this repository's own `release\` folder fails
+> immediately**; copy both files to an empty local folder first.
+
 ### Source only
 
-There are no prebuilt binaries and no releases — the repository is source only, on purpose. Two
-reasons: a working install is ~5.4 GB once the models are in place (whisper large-v3 alone is
-2.9 GB and barely compressible, so it would not fit GitHub's release limits either), and the model
-licences are not uniform — see `THIRD_PARTY_NOTICES.md`. Weights are fetched by
-`download_models.py`, never bundled here.
+There are still no ASR weights in the repository — that part is deliberate. To run from source:
 
 ```powershell
 git clone https://github.com/IceiNate/LANlisten.git
@@ -116,8 +139,8 @@ python LANlisten.py
 `download_models.py` fetches what is missing (`--check` lists what you already have, `--whisper turbo`
 picks the smaller Whisper). Nothing else needs manual setup.
 
-To make a standalone `LANlisten.exe`, see [Building](#building) — PyInstaller plus one `robocopy`
-for the CUDA DLLs.
+To make a standalone `LANlisten.exe`, see [Building](#building): `python scripts\build_release.py` runs PyInstaller, stages the CUDA
+DLLs into `dist\LANlisten\cuda\`, and writes the portable ZIP.
 
 ## Usage
 

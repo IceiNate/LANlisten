@@ -9,11 +9,11 @@
 
 | path | wall s | decode RTF | first text (audio/wall) | final (audio/wall) | CER/WER | text |
 |---|---:|---:|---:|---:|---:|---|
-| cpu/int8 | 26.545 | 4.747 | 1.20s / 3.796s | 5.59s / 26.545s | 0.000 | `寮€鏀炬椂闂存棭涓?鐐硅嚦涓嬪崍5鐐广€俙 |
+| `开放时间早上9点至下午5点。` |
 
 ## Authoritative offline decode
 
-- cpu/int8: 1.347s, 0.154 CER/WER, `寮€鏀炬椂闂存棭涓婁節鐐硅嚦涓嬪崍浜旂偣銆俙
+, `开放时间早上九点至下午五点。`
 
 ## Text agreement with the authoritative decode
 

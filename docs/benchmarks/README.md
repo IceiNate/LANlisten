@@ -30,12 +30,12 @@ up with speech; values above 1.0 cannot.
 | CUDA int8_float16 | zh.wav, 5.592 s | 1.440 s | 0.257 | 0.60 s / 0.096 s | 5.59 s / 1.440 s | 0.000 | 708.5 / 2105.3 MiB |
 | CPU int8, 6 threads | en.wav, 7.152 s | 30.893 s | 4.319 | 0.60 s / 1.193 s | 7.15 s / 30.893 s | 0.000 | 621.8 / 3147.6 MiB |
 | CPU int8, 6 threads | zh.wav, 5.592 s | 22.840 s | 4.084 | 1.20 s / 3.651 s | 5.59 s / 22.840 s | 0.000 | 525.2 / 3146.7 MiB |
-| CUDA float16, 750 ms step | large-v3 en.wav, 7.152 s | 2.862鈥?.540 s | 0.400鈥?.495 | 1.80 s / 0.38鈥?.46 s | 7.15 s / 2.86鈥?.54 s | 0.067* | 738.6 / 5980.1 MiB |
+| CUDA float16, 750 ms step | large-v3 en.wav, 7.152 s | 2.862–3.540 s | 0.400–0.495 | 1.80 s / 0.38–0.46 s | 7.15 s / 2.86–3.54 s | 0.067* | 738.6 / 5980.1 MiB |
 
 The fixed published transcripts are:
 
 - English: `The tribal chieftain called for the boy and presented him with 50 pieces of gold.`
-- Chinese: `寮€鏀炬椂闂存棭涓?鐐硅嚦涓嬪崍5鐐广€俙
+- Chinese: `开放时间早上九点至下午五点。`
 
 Streaming reproduced both exactly (CER/WER 0). The separate whole-slice
 beam-2 decode returned `chief then` / Chinese numerals (`涔濈偣`, `浜旂偣`), so its
@@ -49,10 +49,10 @@ reference used to score the streaming result.
 ### large-v3 default cadence
 
 The GPU-high default is large-v3. At the small model's 250 ms decode cadence,
-the same 7.152 s English fixture took **9.47鈥?0.28 s** (RTF **1.32鈥?.44**) on
+the same 7.152 s English fixture took **9.47–10.28 s** (RTF **1.32–1.44**) on
 three fresh runs: growing-buffer decode falls behind speech. Raising
-`streaming_step_ms` to 750 gives **2.86鈥?.54 s** (RTF **0.40鈥?.50**) and still
-shows the first draft at 1.8 s audio. One second gives RTF 0.37鈥?.41 but delays
+`streaming_step_ms` to 750 gives **2.86–3.54 s** (RTF **0.40–0.50**) and still
+shows the first draft at 1.8 s audio. One second gives RTF 0.37–0.41 but delays
 the first draft to 2.4 s. The runtime therefore selects 250 ms for small,
 500 ms for medium/turbo, and 750 ms for large-v3 automatically; explicit
 `streaming_step_ms` overrides it. This is decode cadence, not VAD latency: the
@@ -92,13 +92,13 @@ per-process VRAM figure was fabricated.
 One process, one loaded large-v3, 100 sequential repeats of the same 7.152 s
 English fixture at the automatic 750 ms step (2026-12-16):
 
-- **318.0 s total**; per-loop wall 2.735鈥?.916 s, average 3.180 s
-- per-loop decode RTF 0.382鈥?.687, average 0.444 (one host-contention outlier;
-  steady-state loops were ~0.42鈥?.52)
+- **318.0 s total**; per-loop wall 2.735–4.916 s, average 3.180 s
+- per-loop decode RTF 0.382–0.687, average 0.444 (one host-contention outlier;
+  steady-state loops were ~0.42–0.52)
 - **100/100 finals contained the exact reference sentence**, with exactly one
   final update per loop; stream text used `fifty` vs offline `50`, the same
   WER 0.067 documented above
-- working set 709.55鈥?12.09 MiB; first-to-last growth **2.54 MB**, i.e. steady
+- working set 709.55–712.09 MiB; first-to-last growth **2.54 MB**, i.e. steady
   after warm-up. Process peak working set was 3073.4 MiB and peak private
   6022.6 MiB, both including model load; per-process GPU memory remains `null`
   for this WDDM driver
