@@ -88,11 +88,19 @@ jobs:
           python-version: "3.12"
           architecture: x64
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-cuda.txt
       - name: Install pinned dependencies and PyInstaller
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pyinstaller==6.22.3
+      - name: Install pinned NVIDIA runtime wheels for the portable payload
+        timeout-minutes: 12
+        run: |
+          # scripts/build_release.py stages the CUDA DLLs from site-packages/nvidia
+          # and refuses to build the default `full` variant without all 17 DLLs.
+          python -m pip install -r requirements-cuda.txt
       - name: Build clean portable ZIP and verify default exclusions
         run: python scripts/build_release.py
       - name: Audit portable ZIP independently

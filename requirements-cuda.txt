@@ -1,0 +1,16 @@
+# NVIDIA CUDA 12 / cuDNN 9 runtime wheels for the GPU-capable portable build.
+#
+# scripts/build_release.py stages these DLLs out of the interpreter's
+# site-packages/nvidia tree (no download happens inside the build script), so the
+# interpreter that runs PyInstaller must have them installed. The pins below are
+# the versions the 1.0.0 build was exercised with on 2026-12-16/17.
+#
+# Install with:  python -m pip install -r requirements-cuda.txt
+#
+# The release host or CI runner needs all four for the default `full` variant.
+# The opt-in `slim` variant only needs the cuBLAS pair, but the pair comes from
+# the same wheel; install the whole file either way.
+nvidia-cublas-cu12==12.9.2.10
+nvidia-cudnn-cu12==9.29.0.40
+nvidia-cuda-runtime-cu12==12.9.79
+nvidia-cuda-nvrtc-cu12==12.9.86

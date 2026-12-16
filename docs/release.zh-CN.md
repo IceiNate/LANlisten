@@ -46,6 +46,12 @@ Windows 虚拟机验收。
 `scripts/check_dist.py release --installer --version 1.0.0` 再次通过：3 项校验、
 1176 个常规文件、无 ASR 权重、17 个 CUDA DLL、安装器与分卷齐全。
 
+构建前置：默认 `full` 便携包要求构建机解释器的 `site-packages/nvidia/` 下已有
+cuBLAS、cuDNN、CUDA Runtime、NVRTC 的 17 个运行时 DLL，缺一个
+`scripts/build_release.py` 就拒绝构建。因此发布机与 CI 都需先
+`python -m pip install -r requirements-cuda.txt`（`ci.yml` 的 package job 与
+`release.yml` 的 build job 已内置该步骤，版本与 1.0.0 实测一致）。
+
 - **安装/卸载端到端**：把安装器与其 `.bin` 分卷复制到 `%TEMP%` 后以
   `/VERYSILENT` 安装，退出码 0、耗时 98.9 s、落地 1179 个文件 /
   2,376,694,959 B，安装日志 444,716 B 且含 `Installation process succeeded`；
