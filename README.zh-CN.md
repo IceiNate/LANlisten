@@ -14,13 +14,16 @@
                                             原文 + 中文译文 同时显示 <── 本机 Ollama 翻译
 ```
 
-- **实时**：实测端到端 **0.65~1.0 秒**（切句 0.2s + 识别 0.1~0.3s + 翻译 0.25~0.35s）。
+- **低延迟**：传统静音切句→整句识别→整句翻译路线曾实测端到端约 **0.65~1.0 秒**；升级后的流式原文草稿会先出现，但首字延迟、定稿延迟与准确率随语种、GPU/CPU 和模型而变，旧数字不能外推到所有路线。
 - **多语种**：日语 / 英语 / 韩语 / 中文 / 粤语，可自动判断，也可以手动锁死。
 - **分语种识别引擎**：日语走 sherpa-onnx zipformer（专为日语训练，RTF 0.015，比 whisper 快一个数量级），中文/粤语走 SenseVoice（带标点与大小写），英语和韩语走 whisper large-v3。全部本机跑，不联网。
 - **双语同屏**：原文一行、译文一行；也可以切成「仅原文」或「仅译文」，托盘菜单和设置面板都能一键切换。
 - **不挡视线**：字幕框默认点击穿透，鼠标可以直接点后面的东西。
-- **只翻整句**：说话过程中的半句不送翻译，一句说完才翻一次。省一半以上的翻译调用，译文也不会每半秒抖一次。
-- **稳定前缀**：屏幕上已经出现的字不会被下一帧改写。亮白＝已确认，暗灰＝还在听，只有末尾几个字会变。
+- **原文流式预览（Whisper 路线）**：常驻 Whisper 时，同一份已加载的权重随新增音频连续解码，用 LocalAgreement 更新临时原文；亮白只标出经过多帧确认的稳定前缀，尚未确认的尾部保持暗灰。已确认前缀只增长，但**整条草稿仍可能缩短或改写**；亮白不是不可推翻的权威，最终以整句识别为准。
+- **整句定稿**：VAD 切出一句后，仍用完整句音频做一次权威识别，再按整句翻译（译文默认不做逐片段翻译）。草稿里的犹豫、重复和猜测不会写进字幕文件或字幕库；最终原文以整句识别为准。默认译文仍是整句，译文跟着原文一句一句出。
+- **稳定前缀，不冻结猜测**：Whisper 尾部暂缓点亮几个词/字，等后续音频再次确认，降低把「续写猜测」当成稳定文字的风险；句末的整句回正仍可改掉草稿里的猜测。
+- **字幕库与编辑器**：可额外保存只含文字、不含音频的可搜索字幕库（SQLite）；按场次、语言、关键词查原文/译文，支持改正文、修正翻译、删除整场与重命名说话人。手动编辑会先提醒未保存更改；使用前仍建议备份库文件。
+- **可选说话人标签**：仅在提供兼容的本地说话人嵌入模型时尽力标注与重命名；模型不随包分发，缺模型不影响识别、翻译或字幕显示。
 - **只抓一个程序的声音**：可以让它只听某个播放器或浏览器，别的程序（语音通话、游戏音效）不会干扰识别。
 - **翻译在本机**：默认走本机 Ollama 的 qwen3.5:9b，不花钱、不联网、约 0.3 秒一句；没有 Ollama 或调用失败时自动退回云端。
 - **弹幕式历史**：最近几句译文会以渐淡的方式堆在当前字幕上方，像弹幕一样能回看上一句说了什么；行数可调，也可以一键关掉。
@@ -56,8 +59,19 @@
 - **为「读」设计，不是为演示设计。** 稳定前缀（已确认的字永不重写）、只翻整句、弹幕式渐淡历史、
   1~12 行折行、每场运行自动落一份 SRT/VTT/TXT/MD/实时 HTML。
 
-也要说清楚**它不是**什么：不是流式识别研究项目。句子要等一个静音阈值才出，所以最后一句话说完到字幕出现
-有 0.5~0.8 秒。想要逐字上屏，去看 WhisperLiveKit 的 AlignAtt / LocalAgreement——这块差距我不掩饰。
+也要说清楚流式的**范围**：默认 `streaming_asr: "whisper"` 在 Whisper 常驻且运行于 CUDA 时，
+复用同一份权重随新增音频连续解码；走 SenseVoice / sherpa 离线模型的路线（例如
+`asr_engine: "auto"` 且语言明确为 zh/yue/ja）仍沿用已有时长节流的整段草稿，并不会凭空变成流式。
+CPU 上的 Whisper 实测 RTF 4.08~4.32（比实时慢四倍多），逐字重解码只会越落越远，所以运行时自动
+不挂草稿，直接用句末整句识别。草稿是临时字幕，只有 VAD 句末后的整句识别才写历史、导出文件与
+字幕库。固定英文/中文样本的延迟、准确率与内存见
+[docs/benchmarks/README.md](docs/benchmarks/README.md)；其他设备和语种仍应复跑同一套基准，
+不能把本机数字或旧宣传延迟外推到所有机器。原文草稿早于译文，不能称为逐词对齐的同声传译。
+
+CUDA 上也不会对每个模型都用同一个刷新频率：草稿步长按模型自动取 large-v3 `750 ms`、
+medium/turbo `500 ms`、small `250 ms`。large-v3 在参考机上以 750 ms 步长实测首稿约 1.8 秒、
+RTF 0.40~0.50；250 ms 时 RTF 升到 1.32~1.44，会越追越远。`streaming_step_ms` 可显式覆盖，
+但更低不等于更好。
 
 ---
 
@@ -409,19 +423,27 @@ LANlisten.exe --process PotPlayerMini
 | `mic_gain` | `1.0` | 麦克风混入前的增益（1.0 原样），自己声音偏小就调 1.5~2.5 |
 | `target_langs` | `[]` | 译文语言列表，空 = 简体中文；给一个换目标语；给两个（如 `["zh","ja"]`）**同时显示两种译文** |
 | `asr_max_engines` | `2` | 常驻 ASR 引擎上限（1~4），超出按 LRU 卸载；正在识别的那一套永不卸载 |
+| `streaming_asr` | `"whisper"` | 原文增量草稿：`whisper` 仅复用常驻 CUDA Whisper；`off` 关闭。SenseVoice/sherpa 仍走整段节流草稿 |
+| `streaming_step_ms` | `0` | 逐次解码的最小步长（毫秒）。0 = 按模型自动（large-v3 750 / medium 与 turbo 500 / small 250），显式值限制在 250~5000 |
 
 #### 草稿字幕怎么滚
 
-讲话过程中画面上的原文是**实时草稿**：每 0.3 秒左右重新识别一次当前这句还没完的话，先显示出来，不用等停口。
+讲话过程中画面上的原文是**实时草稿**，但不同路由的生成方式不同：
 
-- **已确认的字不会回退**。草稿用「最长公共前缀」定稿：连续两次识别的相同开头算确认，显示为亮色，后面还在变的部分是暗色。确认过的字只增不减，改口只在未确认的尾巴上发生。
-- **停口 200 毫秒就定稿**（`silence_ms`），定稿时同步翻译、存档。
-- **ASR 跟不上时丢旧草稿**，队列里只留最新的和定稿的，所以不会出现"字幕越落越远"。
-- 草稿识别**不进历史字幕、不写 srt/vtt**，只有定稿句进。
-- 代价：每秒多跑 3 次左右识别。日语/中文走 CPU 的 sherpa，实测每句草稿 30~120 毫秒；`en/ko/auto` 走 Whisper GPU，草稿用 `beam_size=1`。
-- 想要更省 CPU：`partial_interval_s` 调 `0.6`。想要更稳（草稿少抖但出得慢）：调 `0.5`~`0.9`。
+- **Whisper + CUDA（真增量）**：常驻模型只对新到的音频续解，LocalAgreement 只把连续多帧相同的
+  前缀算作已确认；已确认前缀只增长。Whisper 最后两个词/字会暂缓点亮，等更多音频同意才释放，
+  所以暗色尾巴仍可能缩短或改写。small 模型在 GPU 上实测英文 RTF 0.309、中文 0.257；large-v3
+  在 750 ms 步长下英文 RTF 0.40~0.50、首稿约 1.8 秒。模型越大，自动步长越保守。
+- **Whisper + CPU（句末整句）**：实测 RTF 4.08~4.32，不挂逐字草稿，避免越识别越落后。
+- **SenseVoice / sherpa 离线路线**：仍按 `partial_interval_s` 对当前整段音频做时长节流草稿；
+  日语/中文的 CPU sherpa 草稿实测每句约 30~120 毫秒。
+- **定稿**：停口 200 毫秒触发 VAD 句末，**整句离线识别是唯一权威原文**，随后整句翻译、写历史
+  和字幕库。流式草稿即使标了 final 也不落盘；若草稿整段被静音或幻觉过滤掉，仍会回退到整句识别。
+- **队列**：草稿只保留最新，整句终稿不能丢；退出时会先冲掉未结束的句子再释放模型。
 
-> Whisper 侧**没有**用「滚窗只识别最后几秒」的方案（`docs/streaming-eval.zh-CN.md` 里的 L1 LocalAgreement-2）：截断的音频上 Whisper 幻觉率很高，幻觉一旦被算进"已确认前缀"就再也退不回去，直接违反上面那条硬约束。整句重识别的成本由"只保最新草稿"的队列吃掉。
+想调整整段草稿的间隔：`partial_interval_s` 调 `0.6` 更省 CPU，`0.5~0.9` 更稳但更慢。
+固定音频的完整延迟/准确率/内存矩阵、CPU 8 线程反而更慢的原因与复现命令见
+[docs/benchmarks/README.md](docs/benchmarks/README.md)。
 
 ---
 
@@ -522,14 +544,18 @@ cd /d <仓库目录>
 python -m PyInstaller --noconfirm LANlisten.spec
 ```
 
-打包前**必须**先把 `dist\LANlisten\models`（2.95 GB）和 `dist\LANlisten\cuda`（1.95 GB）移出去，因为 `--noconfirm` 会把整个 `dist\LANlisten` 删掉：
+正式发布请用 `python scripts\build_release.py`（默认不带任何 ASR 权重）。它会运行 PyInstaller，随后从当前 Python 环境的 `site-packages\nvidia\` 自动把 cuBLAS、cuDNN、CUDA Runtime 与 NVRTC 的 DLL（17 个，约 1.95 GB）放进 `dist\LANlisten\cuda\`，缺文件会直接失败，不产出一个到 GPU 才炸的包。权限文本随 `licenses\nvidia-cuda\` 与 `licenses\nvidia-cudnn\` 一并打包。
+
+需要更小的 CUDA 裁剪便携包时，显式运行 `python scripts\build_release.py --variant slim`，产出 `release\LANlisten-<版本>-windows-x64-slim.zip`。它不再把 cuDNN、CUDA Runtime 和 NVRTC 复制进 `cuda\`，该目录只保留 `cublas64_12.dll` 与 `cublasLt64_12.dll`；`_internal\ctranslate2\cudnn64_9.dll` 是 ctranslate2 wheel 自带的轻量加载器，原样保留。已用 faster-whisper large-v3 的 CUDA float16 真实识别验证；其他 ASR 引擎、设备、模型格式或量化未覆盖，不适用时请改用默认 full。slim 只提供便携 ZIP，不能和 `--installer` 一起使用。
+
+只在手动运行 `python -m PyInstaller --noconfirm LANlisten.spec` 时需自行处理 CUDA 库。先移走已有 `dist\LANlisten\models`，因为 `--noconfirm` 会删除整个输出目录；PyInstaller 不会自动收集 pip 包的 NVIDIA 运行库，打包后按下面复制到 `dist\LANlisten\cuda\`（上面的正式脚本已自动完成，无需再手动跑）：
 
 ```powershell
 Move-Item dist\LANlisten\models _stash_models
 Move-Item dist\LANlisten\cuda   _stash_cuda
 ```
 
-打包后**记得**把 CUDA 运行库拷进 `dist\LANlisten\cuda\`（发布包里已经附好，共 1.95 GB），否则 GPU 识别会报
+否则 GPU 识别会在第一次真正解码时失败并报
 `Library cublas64_12.dll is not found or cannot be loaded`：
 
 ```powershell

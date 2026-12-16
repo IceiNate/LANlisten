@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 
 import httpx
 
+import terms as glossary_file
+
 # Placeholder endpoint/model list: override in settings.json ->
 #   "cloud_base": "https://your-provider/v1/messages"
 #   "cloud_models": ["your-model-name"]
@@ -28,7 +30,9 @@ LANG_NAME = {"ja": "日语", "en": "英语", "ko": "韩语", "zh": "中文", "yu
 SYSTEM = (
     "你是资深影视字幕翻译。把用户给出的台词翻译成简体中文。"
     "硬性要求：只输出译文本身；不加引号、不加书名号、不解释、不注音、不写原文；"
-    "保持口语与人物语气，台词宁短勿长；人名、地名、专有名词沿用【参考译名】里的写法；"
+    "保持口语与人物语气，台词宁短勿长；【指定译名】是强制约束：台词里出现表中原名时，"
+    "对应译文必须原样写出指定译文，不得改用别的译法、简称或省略；"
+    "表外的人名、地名、专有名词沿用【上文参考】里的写法；"
     "如果台词是歌词，就译成通顺的中文歌词。"
 )
 
@@ -54,7 +58,9 @@ def system_prompt(targets: list[str] | None = None) -> str:
         f"硬性要求：严格按【目标语言】给出的顺序（{order}），每种语言只输出一行，"
         "行首写语言代码、英文冒号和一个空格，行尾不加标点之外的任何内容；"
         "不加引号、不加书名号、不解释、不注音、不写原文；"
-        "保持口语与人物语气，台词宁短勿长；人名、地名、专有名词沿用【参考译名】里的写法。"
+        "保持口语与人物语气，台词宁短勿长；【指定译名】是强制约束：台词里出现表中原名时，"
+        "对应译文必须原样写出指定译文，不得改用别的译法、简称或省略；"
+        "表外的人名、地名、专有名词沿用【上文参考】里的写法。"
     )
 
 
@@ -166,6 +172,7 @@ class Translator:
         max_tokens: int = 320,
         base: str = "",
         send_context: bool = True,
+        glossary: glossary_file.Glossary | None = None,
     ):
         self.token = token
         self.models = list(models or DEFAULT_MODELS)
@@ -175,6 +182,8 @@ class Translator:
         self.base = (base or DEFAULT_BASE).rstrip("/")
         # 是否把前面几句的原文+译文作为参考发给云端（config: mt_send_context）
         self.send_context = bool(send_context)
+        # 用户维护的术语表；只把本句实际出现的词条放进请求
+        self.glossary = glossary
         self._client: httpx.AsyncClient | None = None
         self.dead: set[str] = set()
         self.stats = {"ok": 0, "fail": 0, "ms": 0.0}
@@ -198,6 +207,7 @@ class Translator:
     def _payload(self, model: str, text: str, lang: str, ctx: Ctx | None,
                  targets: list[str] | None = None) -> dict:
         tgt = list(targets or [])
+        term_block = self.glossary.render(text, tgt) if self.glossary else ""
         return {
             "model": model,
             "max_tokens": self.max_tokens * max(1, len(tgt)),
@@ -206,7 +216,8 @@ class Translator:
             "system": system_prompt(tgt),
             "messages": [{"role": "user",
                           "content": build_user_content(text, lang, ctx, tgt,
-                                                        self.send_context)}],
+                                                        self.send_context,
+                                                        term_block)}],
         }
 
     def _pick_models(self) -> list[str]:
@@ -257,7 +268,7 @@ class Translator:
 
 def build_user_content(text: str, lang: str, ctx: Ctx | None,
                        targets: list[str] | None = None,
-                       send_context: bool = True) -> str:
+                       send_context: bool = True, term_block: str = "") -> str:
     """User message format shared by the cloud and local backends.
 
     ``send_context=False`` drops the previous sentences entirely: they are what leaves
@@ -273,9 +284,14 @@ def build_user_content(text: str, lang: str, ctx: Ctx | None,
         parts.append("【输出格式】每行 `语言代码: 译文`，不要输出其它任何内容\n" + sample)
     elif len(tgt) == 1 and tgt[0] != "zh":
         parts.append(f"【目标语言】{LANG_NAME.get(tgt[0], tgt[0])}")
+    if term_block:
+        # 这是用户指定的译名，不是字幕正文；即使 mt_send_context=false 也应遵守
+        parts.append("【指定译名（强制：原句含左侧原名时，译文必须原样写出右侧指定译文；"
+                     "每行：目标语言 | 原文 => 指定译文）】\n"
+                     + term_block)
     if send_context and ctx and ctx.pairs:
         ref = "\n".join(f"{s} => {d}" for s, d in ctx.pairs)
-        parts.append("【参考译名（仅供术语一致，不要翻译这些行）】\n" + ref)
+        parts.append("【上文参考（仅供语气与译名连贯，不要翻译这些行）】\n" + ref)
     parts.append("【待译台词】\n" + (text or "").strip())
     return "\n\n".join(parts)
 
@@ -372,6 +388,7 @@ class LocalTranslator:
         num_ctx: int = 0,
         autostart: bool = True,
         send_context: bool = True,
+        glossary: glossary_file.Glossary | None = None,
     ):
         self.model = model
         self.base = base.rstrip("/")
@@ -385,6 +402,7 @@ class LocalTranslator:
             self.num_ctx = 0
         # 是否把前面几句的原文+译文放进 prompt（config: mt_send_context）
         self.send_context = bool(send_context)
+        self.glossary = glossary
         # 只在第一次真正发请求时说明上下文设置，方便日后排查「模型重载」
         self._ctx_logged = False
         self._warned_reload = False
@@ -480,12 +498,14 @@ class LocalTranslator:
     def _body(self, text: str, lang: str, ctx: Ctx | None, think: bool | None,
               targets: list[str] | None = None) -> dict:
         tgt = list(targets or [])
+        term_block = self.glossary.render(text, tgt) if self.glossary else ""
         b = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt(tgt)},
                 {"role": "user", "content": build_user_content(text, lang, ctx, tgt,
-                                                               self.send_context)},
+                                                               self.send_context,
+                                                               term_block)},
             ],
             "stream": False,
             "keep_alive": self.keep_alive,
@@ -602,20 +622,23 @@ class FallbackTranslator:
         return self.primary.avg_ms if hasattr(self.primary, "avg_ms") else 0.0
 
 
-def make_translator(cfg: dict, token: str):
+def make_translator(cfg: dict, token: str,
+                    glossary: glossary_file.Glossary | None = None):
     """Build a translator from config; local mode may fall back to cloud."""
     backend = str(cfg.get("mt_backend") or "local").lower()
     models = cfg.get("cloud_models") or cfg.get("models") or None
     base = cfg.get("cloud_base") or DEFAULT_BASE
     # 上一两句作为参考是否随请求发出（隐私开关）；本地与云端各自持有同一份设置
     send_context = bool(cfg.get("mt_send_context", True))
+    glossary = glossary or glossary_file.Glossary(glossary_file.terms_path(cfg))
     if backend == "cloud":
         if not (token and base):
             raise RuntimeError(
                 "cloud backend needs cloud_base + a token "
                 "(env var named by cloud_token_env)"
             )
-        return Translator(token, models=models, base=base, send_context=send_context)
+        return Translator(token, models=models, base=base, send_context=send_context,
+                          glossary=glossary)
     local = LocalTranslator(
         model=cfg.get("ollama_model") or OLLAMA_MODEL,
         base=cfg.get("ollama_base") or OLLAMA_BASE,
@@ -623,10 +646,12 @@ def make_translator(cfg: dict, token: str):
         num_ctx=int(cfg.get("ollama_num_ctx") or 0),
         autostart=bool(cfg.get("ollama_autostart", True)),
         send_context=send_context,
+        glossary=glossary,
     )
     if cfg.get("mt_fallback_cloud", True) and token and base:
         return FallbackTranslator(local, Translator(token, models=models, base=base,
-                                                    send_context=send_context))
+                                                    send_context=send_context,
+                                                    glossary=glossary))
     return local
 
 

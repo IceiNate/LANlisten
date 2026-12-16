@@ -118,8 +118,9 @@ def is_halluc(text: str, lang: str) -> bool:
 
 
 class Asr:
-    def __init__(self, model_path: str, lang: str | None = None, device: str = "cuda", compute_type: str = "float16"):
-        self.model = load_whisper(model_path, device, compute_type)
+    def __init__(self, model_path: str, lang: str | None = None, device: str = "cuda",
+                 compute_type: str = "float16", cpu_threads: int = 6):
+        self.model = load_whisper(model_path, device, compute_type, cpu_threads)
         self.lang = lang
         self.lang_locked = bool(lang)
         self.ms = 0.0
@@ -132,11 +133,16 @@ class Asr:
             return
         t0 = time.monotonic()
         try:
-            self.model.transcribe(
+            segments, _info = self.model.transcribe(
                 (np.random.default_rng(1).standard_normal(SR).astype(np.float32) * 0.003),
                 language=self.lang, beam_size=1, temperature=0.0,
                 without_timestamps=True, condition_on_previous_text=False, vad_filter=False,
             )
+            # faster-whisper's transcribe is a generator: merely calling it does
+            # not touch CTranslate2/CUDA.  Consume one real decode so a missing
+            # cuBLAS/cuDNN DLL cannot be reported as a successful warm-up.
+            segments = iter(segments)
+            next(segments, None)
             self._warmed = True
             print(f"[asr] 预热完成 {time.monotonic()-t0:.2f}s", flush=True)
         except Exception as e:  # noqa: BLE001

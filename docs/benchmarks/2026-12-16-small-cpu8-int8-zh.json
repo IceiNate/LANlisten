@@ -1,0 +1,112 @@
+{
+  "schema": "lanlisten-stream-bench-v1",
+  "generated_at": "2026-12-16T14:17:19.554632+00:00",
+  "environment": {
+    "platform": "Windows-11-10.0.22631-SP0",
+    "python": "3.12.13",
+    "hostname_redacted": true,
+    "gpu_total_before": {
+      "used_mib": 3302,
+      "total_mib": 16376
+    }
+  },
+  "model": {
+    "whisper_name": "small",
+    "dir": "D:\\DSH\\LANlisten\\models\\models--Systran--faster-whisper-small\\snapshots\\536b0662742c02347bc0e980a01041f333bce120",
+    "device": "cpu",
+    "compute_type": "int8",
+    "load_s": 1.0373414999921806
+  },
+  "audio": {
+    "path": "D:\\DSH\\LANlisten\\models-asr\\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17\\test_wavs\\zh.wav",
+    "duration_s": 5.592,
+    "language": "zh",
+    "reference": "开放时间早上9点至下午5点。",
+    "reference_source": "fixed published transcript"
+  },
+  "memory": {
+    "before": {
+      "working_set_bytes": 31330304,
+      "peak_working_set_bytes": 31330304,
+      "private_bytes": 662286336,
+      "peak_private_bytes": 662286336
+    },
+    "loaded": {
+      "working_set_bytes": 376954880,
+      "peak_working_set_bytes": 726581248,
+      "private_bytes": 2992623616,
+      "peak_private_bytes": 3176153088
+    },
+    "after": {
+      "working_set_bytes": 412385280,
+      "peak_working_set_bytes": 726581248,
+      "private_bytes": 3184500736,
+      "peak_private_bytes": 3330764800
+    },
+    "peak_working_set_bytes": 667672576,
+    "peak_private_bytes": 3330699264,
+    "gpu_own_mib": null
+  },
+  "results": [
+    {
+      "label": "cpu/int8",
+      "offline": {
+        "text": "开放时间早上九点至下午五点。",
+        "wall_s": 1.3465808000037214
+      },
+      "stream": {
+        "loops": 1,
+        "chunk_ms": 300,
+        "realtime": false,
+        "runs": [
+          {
+            "loop": 1,
+            "audio_s": 5.592,
+            "wall_s": 26.544555800006492,
+            "feed_wall_s": 26.543863100057933,
+            "decode_rtf": 4.746756634488186,
+            "chunk_ms": 300,
+            "feed_calls": 20,
+            "updates": 6,
+            "final_updates": 1,
+            "first_text_wall_s": 3.7961144000000786,
+            "first_text_audio_s": 1.2,
+            "final_wall_s": 26.54453280000598,
+            "final_audio_s": 5.592,
+            "text": "开放时间早上9点至下午5点。",
+            "peak_working_set_bytes": 415051776
+          }
+        ]
+      },
+      "memory": {
+        "peak_working_set_bytes": 667672576,
+        "peak_private_bytes": 3330699264,
+        "gpu_own_mib": null
+      }
+    }
+  ],
+  "stream": {
+    "loops": 1,
+    "chunk_ms": 300,
+    "realtime": false,
+    "runs": [
+      {
+        "loop": 1,
+        "audio_s": 5.592,
+        "wall_s": 26.544555800006492,
+        "feed_wall_s": 26.543863100057933,
+        "decode_rtf": 4.746756634488186,
+        "chunk_ms": 300,
+        "feed_calls": 20,
+        "updates": 6,
+        "final_updates": 1,
+        "first_text_wall_s": 3.7961144000000786,
+        "first_text_audio_s": 1.2,
+        "final_wall_s": 26.54453280000598,
+        "final_audio_s": 5.592,
+        "text": "开放时间早上9点至下午5点。",
+        "peak_working_set_bytes": 415051776
+      }
+    ]
+  }
+}

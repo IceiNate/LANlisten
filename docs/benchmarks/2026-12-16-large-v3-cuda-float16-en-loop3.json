@@ -1,0 +1,180 @@
+{
+  "schema": "lanlisten-stream-bench-v1",
+  "generated_at": "2026-12-16T14:41:47.790199+00:00",
+  "environment": {
+    "platform": "Windows-11-10.0.22631-SP0",
+    "python": "3.12.13",
+    "hostname_redacted": true,
+    "gpu_total_before": {
+      "used_mib": 3676,
+      "total_mib": 16376
+    }
+  },
+  "model": {
+    "whisper_name": "large-v3",
+    "dir": "D:\\DSH\\LANlisten\\models\\models--Systran--faster-whisper-large-v3\\snapshots\\edaa852ec7e145841d8ffdb056a99866b5f0a478",
+    "device": "cuda",
+    "compute_type": "float16",
+    "load_s": 5.896176199996262
+  },
+  "audio": {
+    "path": "D:\\DSH\\LANlisten\\models-asr\\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17\\test_wavs\\en.wav",
+    "duration_s": 7.152,
+    "language": "en",
+    "reference": "The tribal chieftain called for the boy and presented him with 50 pieces of gold.",
+    "reference_source": "fixed published transcript"
+  },
+  "memory": {
+    "before": {
+      "working_set_bytes": 31580160,
+      "peak_working_set_bytes": 31580160,
+      "private_bytes": 662429696,
+      "peak_private_bytes": 662429696
+    },
+    "loaded": {
+      "working_set_bytes": 227942400,
+      "peak_working_set_bytes": 3296694272,
+      "private_bytes": 5047562240,
+      "peak_private_bytes": 5058691072
+    },
+    "after": {
+      "working_set_bytes": 745914368,
+      "peak_working_set_bytes": 3296694272,
+      "private_bytes": 6044561408,
+      "peak_private_bytes": 6281588736
+    },
+    "peak_working_set_bytes": 3230494720,
+    "peak_private_bytes": 6281490432,
+    "gpu_own_mib": null
+  },
+  "results": [
+    {
+      "label": "cuda/float16",
+      "offline": {
+        "text": "The tribal chieftain called for the boy and presented him with 50 pieces of gold.",
+        "wall_s": 1.4980312999978196
+      },
+      "stream": {
+        "loops": 3,
+        "chunk_ms": 300,
+        "realtime": false,
+        "runs": [
+          {
+            "loop": 1,
+            "audio_s": 7.152,
+            "wall_s": 10.278844500004197,
+            "feed_wall_s": 10.27781749998394,
+            "decode_rtf": 1.4370550195726983,
+            "chunk_ms": 300,
+            "feed_calls": 25,
+            "updates": 14,
+            "final_updates": 1,
+            "first_text_wall_s": 0.8946436999976868,
+            "first_text_audio_s": 1.5,
+            "final_wall_s": 10.278818699996918,
+            "final_audio_s": 7.152,
+            "text": "The tribal chieftain called for the boy and presented him with fifty pieces of gold.",
+            "peak_working_set_bytes": 744845312
+          },
+          {
+            "loop": 2,
+            "audio_s": 7.152,
+            "wall_s": 9.55957350000972,
+            "feed_wall_s": 9.558626399972127,
+            "decode_rtf": 1.3364969798618744,
+            "chunk_ms": 300,
+            "feed_calls": 25,
+            "updates": 14,
+            "final_updates": 1,
+            "first_text_wall_s": 0.8999068000121042,
+            "first_text_audio_s": 1.5,
+            "final_wall_s": 9.559550100006163,
+            "final_audio_s": 7.152,
+            "text": "The tribal chieftain called for the boy and presented him with fifty pieces of gold.",
+            "peak_working_set_bytes": 745619456
+          },
+          {
+            "loop": 3,
+            "audio_s": 7.152,
+            "wall_s": 9.472994800002198,
+            "feed_wall_s": 9.47197079997568,
+            "decode_rtf": 1.324380704694586,
+            "chunk_ms": 300,
+            "feed_calls": 25,
+            "updates": 14,
+            "final_updates": 1,
+            "first_text_wall_s": 0.9621961000084411,
+            "first_text_audio_s": 1.5,
+            "final_wall_s": 9.472964700005832,
+            "final_audio_s": 7.152,
+            "text": "The tribal chieftain called for the boy and presented him with fifty pieces of gold.",
+            "peak_working_set_bytes": 745918464
+          }
+        ]
+      },
+      "memory": {
+        "peak_working_set_bytes": 3230494720,
+        "peak_private_bytes": 6281490432,
+        "gpu_own_mib": null
+      }
+    }
+  ],
+  "stream": {
+    "loops": 3,
+    "chunk_ms": 300,
+    "realtime": false,
+    "runs": [
+      {
+        "loop": 1,
+        "audio_s": 7.152,
+        "wall_s": 10.278844500004197,
+        "feed_wall_s": 10.27781749998394,
+        "decode_rtf": 1.4370550195726983,
+        "chunk_ms": 300,
+        "feed_calls": 25,
+        "updates": 14,
+        "final_updates": 1,
+        "first_text_wall_s": 0.8946436999976868,
+        "first_text_audio_s": 1.5,
+        "final_wall_s": 10.278818699996918,
+        "final_audio_s": 7.152,
+        "text": "The tribal chieftain called for the boy and presented him with fifty pieces of gold.",
+        "peak_working_set_bytes": 744845312
+      },
+      {
+        "loop": 2,
+        "audio_s": 7.152,
+        "wall_s": 9.55957350000972,
+        "feed_wall_s": 9.558626399972127,
+        "decode_rtf": 1.3364969798618744,
+        "chunk_ms": 300,
+        "feed_calls": 25,
+        "updates": 14,
+        "final_updates": 1,
+        "first_text_wall_s": 0.8999068000121042,
+        "first_text_audio_s": 1.5,
+        "final_wall_s": 9.559550100006163,
+        "final_audio_s": 7.152,
+        "text": "The tribal chieftain called for the boy and presented him with fifty pieces of gold.",
+        "peak_working_set_bytes": 745619456
+      },
+      {
+        "loop": 3,
+        "audio_s": 7.152,
+        "wall_s": 9.472994800002198,
+        "feed_wall_s": 9.47197079997568,
+        "decode_rtf": 1.324380704694586,
+        "chunk_ms": 300,
+        "feed_calls": 25,
+        "updates": 14,
+        "final_updates": 1,
+        "first_text_wall_s": 0.9621961000084411,
+        "first_text_audio_s": 1.5,
+        "final_wall_s": 9.472964700005832,
+        "final_audio_s": 7.152,
+        "text": "The tribal chieftain called for the boy and presented him with fifty pieces of gold.",
+        "peak_working_set_bytes": 745918464
+      }
+    ]
+  }
+}

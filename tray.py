@@ -75,13 +75,15 @@ class Tray:
     def __init__(self, on_toggle, on_clear, on_quit, on_adjust, on_orig,
                  on_settings, on_open_log, on_open_dir, state="boot", on_hist=None,
                  on_transcripts=None, on_live=None, on_mode=None, on_hotwords=None,
-                 on_obs=None, on_clear_log=None):
+                 on_obs=None, on_clear_log=None, on_library=None, on_setup=None):
         self.on_hist = on_hist or (lambda: None)
         self.on_transcripts = on_transcripts or (lambda: None)
         self.on_live = on_live or (lambda: None)
         self.on_hotwords = on_hotwords or (lambda: None)
         self.on_obs = on_obs or (lambda: None)
         self.on_clear_log = on_clear_log or (lambda: None)
+        self.on_library = on_library or (lambda: None)
+        self.on_setup = on_setup or (lambda: None)
         self.hist = True
         self.on_toggle = on_toggle
         self.on_clear = on_clear
@@ -138,6 +140,8 @@ class Tray:
                              checked=lambda i: self.hist),
             pystray.MenuItem("设置…", lambda i, it: self.on_settings()),
             pystray.MenuItem("编辑热词", lambda i, it: self.on_hotwords()),
+            pystray.MenuItem("字幕库…", lambda i, it: self.on_library()),
+            pystray.MenuItem("硬件与模型…", lambda i, it: self.on_setup()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("打开日志", lambda i, it: self.on_open_log()),
             pystray.MenuItem("清空日志", lambda i, it: self._clear_log()),

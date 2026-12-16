@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import ttk
 
 import hot
+import terms as glossary
 
 BG = "#16181D"
 CARD = "#1E2128"
@@ -28,14 +29,24 @@ HOT_HINT = ("一行一条：错=对         不带 = 的行是热词\n"
             "例：ハイタン=ハイタイ / 泰坦尼克 / フォートナイト\n"
             "保存后，下一条字幕就会按新规则显示；已上屏的字幕不会改。")
 
+TERMS_HINT = ("一行一条：原文=指定译名（也可写 =>），只影响译文，不改识别原文\n"
+              "例：アリス=艾莉丝        需要区分目标语言时：[en] アリス=Alice\n"
+              "保存后，下一条包含该词的译文立即按新术语发送；已上屏的字幕不会改。")
+
 
 class Panel:
     def __init__(self, on_change, on_adjust, title="LANlisten 设置",
-                 on_hotwords=None, hotwords_path=None, cfg=None):
+                 on_hotwords=None, hotwords_path=None, cfg=None,
+                 terms_path=None, on_terms=None, on_library=None, on_setup=None):
         self.on_change = on_change
         self.on_adjust = on_adjust
         self.on_hotwords = on_hotwords or (lambda: None)
         self.hot_path = hotwords_path
+        self.terms_path = terms_path
+        self.on_terms = on_terms or (lambda: None)
+        self.on_library = on_library or (lambda: None)
+        self.on_setup = on_setup or (lambda: None)
+        self._editor_kind = None
         self.title = title
         # First fill: the caller's cfg seeds every widget before the window is shown
         self._cfg = dict(cfg or {})
@@ -83,6 +94,10 @@ class Panel:
 
     def set_adjust(self, on: bool):
         self.q.put(("adjust", bool(on)))
+
+    def post(self, callback):
+        """Run a callback on the panel's Tk thread (never call Tk from another thread)."""
+        self.q.put(("call", callback))
 
     # ---------- tk thread ----------
     def _run(self):
@@ -209,6 +224,16 @@ class Panel:
                   bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
             side="left", ipadx=10, ipady=3)
 
+        # Translation glossary (terms.txt): names/spellings for the MT prompt, not ASR
+        termsrow = tk.Frame(wrap, bg=BG)
+        termsrow.pack(fill="x", pady=(0, 12))
+        tk.Label(termsrow, text="术语译名", bg=BG, fg=FG, width=9, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        tk.Button(termsrow, text="编辑术语表", command=self._show_terms_editor, bg=CARD, fg=FG,
+                  activebackground="#2A2F38", activeforeground=FG, relief="flat",
+                  bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
+            side="left", ipadx=10, ipady=3)
+
         # 引擎与设备：启动时读一次，改完要重启；麦克风模式例外，改完立即重建采集设备
         self._section(wrap, "引擎与设备")
 
@@ -255,6 +280,14 @@ class Panel:
 
         tk.Label(wrap, text="调整模式下：拖动移动 · 滚轮缩放 · 右键锁定",
                  bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 14))
+
+        extras = tk.Frame(wrap, bg=BG)
+        extras.pack(fill="x", pady=(0, 12))
+        for text, command in (("字幕库…", self.on_library), ("硬件与模型…", self.on_setup)):
+            tk.Button(extras, text=text, command=command, bg=CARD, fg=FG,
+                      activebackground="#2A2F38", activeforeground=FG, relief="flat",
+                      bd=0, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(
+                side="left", expand=True, fill="x", ipady=7, padx=(0, 6) if text == "字幕库…" else (6, 0))
 
         self._built = True
         # 用调用方给的 cfg 先把控件填好，窗口第一次显示时就是真实状态
@@ -589,34 +622,57 @@ class Panel:
 
     # ---------- Hotword editor ----------
     def _show_editor(self):
-        """Open the dictionary editor on the tk thread (that is where we already are)."""
+        """Open the hotword editor on the tk thread (that is where we already are)."""
+        self._open_editor("hot")
+
+    def _show_terms_editor(self):
+        """Open the translation glossary editor on the tk thread."""
+        self._open_editor("terms")
+
+    def _open_editor(self, kind="hot"):
         if not self._built:
             return
         if self.editor is not None:
             try:
-                self.editor.deiconify()
-                self.editor.lift()
-                self.editor.focus_force()
-                return
+                if self._editor_kind == kind:
+                    self.editor.deiconify()
+                    self.editor.lift()
+                    self.editor.focus_force()
+                    return
             except Exception:  # noqa: BLE001
-                self.editor = None
+                pass
+            # Only one editor is open at a time; opening the other kind replaces it.
+            self._close_editor()
         try:
-            self._build_editor()
+            self._build_editor(kind)
         except Exception as e:  # noqa: BLE001
-            print(f"[panel] 打开热词编辑器失败: {e}", flush=True)
+            print(f"[panel] 打开{'术语表' if kind == 'terms' else '热词'}编辑器失败: {e}", flush=True)
 
-    def _build_editor(self):
-        path = self.hot_path or hot.hotwords_path()
+    def _build_editor(self, kind="hot"):
+        is_terms = kind == "terms"
+        if is_terms:
+            path = self.terms_path or glossary.terms_path()
+            editor_title = "LANlisten 术语表"
+            heading = "术语表与指定译名"
+            hint = TERMS_HINT
+            # HINT_HEADER lines already carry their leading "#".
+            missing_body = "\n".join(glossary.HINT_HEADER) + "\n"
+        else:
+            path = self.hot_path or hot.hotwords_path()
+            editor_title = "LANlisten 热词"
+            heading = "热词与替换规则"
+            hint = HOT_HINT
+            missing_body = "".join(f"# {ln}\n" for ln in hot.HINT_HEADER)
         try:
             with open(path, "r", encoding="utf-8-sig") as f:
                 body = f.read()
         except FileNotFoundError:
-            body = "".join(f"# {ln}\n" for ln in hot.HINT_HEADER)
+            body = missing_body
         except Exception as e:  # noqa: BLE001
             body = f"# 读取失败：{e}\n"
 
         ed = tk.Toplevel(self.root)
-        ed.title("LANlisten 热词")
+        ed.title(editor_title)
         ed.configure(bg=BG)
         ed.protocol("WM_DELETE_WINDOW", self._close_editor)
         ed.attributes("-topmost", True)
@@ -624,9 +680,9 @@ class Panel:
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         ed.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(40, (sh - H) // 3)}")
 
-        tk.Label(ed, text="热词与替换规则", bg=BG, fg=FG,
+        tk.Label(ed, text=heading, bg=BG, fg=FG,
                  font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
-        tk.Label(ed, text=HOT_HINT, bg=BG, fg=SUB, justify="left",
+        tk.Label(ed, text=hint, bg=BG, fg=SUB, justify="left",
                  font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=14)
 
         box = tk.Frame(ed, bg=BG)
@@ -650,6 +706,21 @@ class Panel:
 
         def save():
             text = txt.get("1.0", "end")
+            if is_terms:
+                entries, bad = glossary.parse_text(text)
+                try:
+                    glossary.write_file(entries, path)
+                except Exception as e:  # noqa: BLE001
+                    status.config(text=f"保存失败：{e}", fg="#FF7A7A")
+                    return
+                skipped = f"，忽略 {bad} 行无效写法" if bad else ""
+                status.config(text=f"已保存 {len(entries)} 条术语{skipped} → {path}", fg="#5AD18A")
+                # Invalidate the running translator's cache and reread the file next sentence.
+                try:
+                    self.on_terms()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
             words, rules = [], []
             for line in text.splitlines():
                 got = hot.parse_line(line)
@@ -682,6 +753,7 @@ class Panel:
         ed.bind("<Control-s>", lambda _e: save())
         ed.after(120, lambda: txt.focus_force())
         self.editor = ed
+        self._editor_kind = kind
         self._editor_text = txt
 
     def _close_editor(self):
@@ -691,6 +763,7 @@ class Panel:
         except Exception:  # noqa: BLE001
             pass
         self.editor = None
+        self._editor_kind = None
 
     # ---------- Sync ----------
     def _set_widgets(self, cfg: dict):
@@ -767,6 +840,11 @@ class Panel:
                 elif kind == "adjust":
                     self.btn_adjust.config(text="锁定字幕框" if val else "调整字幕框位置",
                                            bg="#2D4A6B" if val else CARD)
+                elif kind == "call":
+                    try:
+                        val()
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[ui] 面板操作失败: {type(exc).__name__}: {exc}", flush=True)
                 elif kind == "hotwords":
                     self._show_editor()
                 elif kind == "quit":

@@ -18,14 +18,18 @@ speaker output ──WASAPI loopback──> Silero VAD ──> per-language ASR 
 
 ## What it does
 
-- **Low latency** — measured end-to-end **0.44–0.65 s** on a 16 GB laptop GPU (VAD 0.2 s + ASR 0.03–0.3 s + translation 0.2–0.35 s).
+- **Low latency** — the earlier silence-cut → whole-sentence ASR → whole-sentence translation route measured **0.44–0.65 s** on a 16 GB laptop GPU (VAD 0.2 s + ASR 0.03–0.3 s + translation 0.2–0.35 s). Streaming draft timing depends on language, model and hardware; those old numbers are not a blanket claim for the new paths.
 - **Five languages** — Japanese, English, Korean, Chinese, Cantonese. Auto-detected, or lock one manually.
 - **Per-language ASR routing** — Japanese goes to a sherpa-onnx zipformer trained on Japanese (RTF ≈ 0.015, an order of magnitude faster than Whisper), Chinese/Cantonese to SenseVoice (with punctuation and casing), English and Korean to Whisper large-v3. All local, no network.
 - **Bilingual overlay** — original on one line, translation on the next; switch to original-only or translation-only from the tray or the settings panel.
 - **Adjustable box** — rows (1–12), width (40–100% of the screen), max height (30–90%), font size, background and position are all configurable, and the whole box is kept on screen.
 - **Click-through** — by default the subtitle bar ignores the mouse so you can still click the video underneath.
 - **Whole sentences only** — partial hypotheses are displayed but never sent to the translator, so you spend far fewer tokens and the translation does not flicker every half second.
-- **Stable prefix** — text already on screen is never rewritten by the next hypothesis. Bright = confirmed, grey = still being heard.
+- **Two-tone prefix** — bright marks the confirmed part and grey the still-changing tail. Confirmed text is grow-only within the draft, but the whole draft can still be revised by a later hypothesis or by the authoritative sentence-end decode.
+- **Streaming draft (Whisper route)** — when Whisper is resident, later audio is decoded incrementally from the loaded model and LocalAgreement separates a bright confirmed prefix from the dim provisional tail. Whisper holds back the last couple of word/character units until more audio agrees. The confirmed prefix grows, but the **whole draft may still shorten or change**; it is never authoritative. Other routes retain their existing cadence.
+- **Authoritative whole-sentence finish** — at VAD sentence end, the complete slice is decoded again through the normal ASR route, then translated as a sentence by default. Draft guesses are shown only on the overlay and are not written to transcripts, exports or the subtitle library. The final decode may correct even bright draft text.
+- **Subtitle library and editor** — an optional text-only, audio-free SQLite library stores the same finalized lines for search, editing, correction of translations, deletion and speaker renaming. Keep a backup before editing.
+- **Optional speaker labels** — best-effort labels/renaming require a compatible local speaker-embedding model that is not bundled; missing models leave ASR/translation/subtitles working.
 - **Single process capture** — optionally listen only to PotPlayer, a browser or a game, ignoring everything else (Windows 10 2004+).
 - **Local translation** — defaults to Ollama with `qwen3.5:9b`: free, offline, ~0.2 s per sentence. Falls back to a cloud backend if you configure one.
 - **Scrolling history** — the last few lines stay on screen, fading out like a danmaku track.
@@ -73,9 +77,22 @@ Concretely, where this one is ahead:
   sentence translation only, fading danmaku history, 1–12 row wrapping, and SRT/VTT/TXT/MD/live-HTML
   written per session.
 
-What it is *not*: a streaming ASR research project. Sentences are emitted after a silence threshold,
-so the first word lands 0.5–0.8 s after the speaker stops. If you want word-by-word ink, look at
-WhisperLiveKit's AlignAtt/LocalAgreement work — that is the honest gap.
+Scope of streaming: default `streaming_asr: "whisper"` reuses a resident CUDA Whisper model for incremental
+**source-text drafts**. Routes that use the offline SenseVoice/sherpa models (for example
+`asr_engine: "auto"` with an explicit zh/yue/ja language) still emit whole-slice drafts on the existing
+cadence. On CPU, measured Whisper RTF is 4.08-4.32 (four times slower than real time), so the runtime
+deliberately keeps the sentence-end path instead of attaching lagging live drafts. Only the sentence-end
+whole-slice decode is authoritative and persisted; a live draft marked final is still display-only.
+Fixed English/Chinese latency, accuracy and memory measurements are in
+[`docs/benchmarks/README.md`](docs/benchmarks/README.md); other devices and languages should rerun that
+harness rather than inherit these numbers.
+Original-text drafts arrive before whole-sentence translations; this is not word-aligned simultaneous
+interpretation.
+
+CUDA does not use one refresh cadence for every model: the draft step is automatic, `750 ms` for
+large-v3, `500 ms` for medium/turbo and `250 ms` for small. On the reference machine large-v3 at
+750 ms produced its first draft in ~1.8 s at RTF 0.40–0.50; at 250 ms RTF rose to 1.32–1.44 and kept
+falling behind. `streaming_step_ms` can override it, but faster is not automatically better.
 
 ## Install
 
@@ -166,6 +183,8 @@ Every control in the settings panel only writes to `settings.json` when you actu
 | `mic_gain` | `1.0` | microphone gain applied before mixing; raise it if your voice sits too low |
 | `target_langs` | `[]` | translation languages; empty = Simplified Chinese, one entry switches the target, two entries show **both at once** |
 | `asr_max_engines` | `2` | max resident ASR engines (1–4); extra ones are evicted LRU, never the one mid-sentence |
+| `streaming_asr` | `"whisper"` | incremental source drafts: `whisper` reuses only a resident CUDA Whisper model; `off` disables. SenseVoice/sherpa keep whole-slice cadence |
+| `streaming_step_ms` | `0` | minimum decode step in ms. 0 = model-dependent (large-v3 750 / medium and turbo 500 / small 250); explicit values are clamped to 250–5000 |
 | `normalize_numbers` | `true` | write numbers as digits in zh/ja: `三千五百` → `3500`, `百分之三十` → `30%` |
 | `ja_punctuate` | `true` | add `、` and `。` to Japanese output that arrives without punctuation |
 | `hotword_fuzzy` | `true` | repair near-miss readings of hotwords by similarity, keeping trailing particles |
@@ -268,9 +287,9 @@ only the current sentence**, large type with a text shadow so it stays readable 
 
 ### Draft subtitles
 
-While somebody is still talking the original line on screen is a **live draft**: roughly every
-0.3 s the unfinished sentence is recognised again and shown immediately instead of waiting for
-the pause.
+While somebody is still talking the original line on screen is a **live draft**. Whisper decodes
+only the newly arrived audio on a model-dependent step (250–750 ms); the offline routes keep their
+older whole-slice cadence.
 
 - **Confirmed text never goes backwards.** A draft is locked in by longest-common-prefix between
   consecutive hypotheses; the confirmed part is drawn bright and only grows, rewrites happen in
@@ -280,8 +299,10 @@ the pause.
 - **Stale drafts are dropped**: the ASR queue keeps only the newest draft plus finals, so captions
   never fall behind.
 - Drafts never enter the history lines, `transcript.txt`, or `srt/vtt`; only finalised sentences do.
-- Cost: about three extra recognitions per second. Japanese/Chinese go through CPU sherpa
-  (30–120 ms per draft); `en/ko/auto` use Whisper on GPU with `beam_size=1` for drafts.
+- Cost: small Whisper on GPU measured English RTF 0.309 and Chinese 0.257; large-v3 needs the
+  automatic 750 ms step (RTF 0.40–0.50), otherwise decoding falls behind. Japanese/Chinese through
+  CPU sherpa measured 30–120 ms per whole-slice draft. Drafts use `beam_size=1`; the final decode
+  remains beam-search quality.
 - Cheaper CPU: raise `partial_interval_s` to `0.6`. Steadier drafts: `0.5`–`0.9`.
 
 > Whisper mode deliberately **does not** use the rolling "last few seconds only" window from
@@ -413,7 +434,11 @@ themselves are deliberately left out:
 python -m PyInstaller --noconfirm LANlisten.spec
 ```
 
-The spec uses `SPECPATH`, so it builds from wherever you cloned it. Two things bite:
+For a release build use `python scripts\build_release.py`. After PyInstaller it stages the CUDA 12 / cuDNN 9 runtime DLLs (17 files, about 1.95 GB, sourced from the build interpreter's `nvidia-*` wheels) into `dist\LANlisten\cuda\`, and refuses to finish if any required DLL is missing. The NVIDIA license texts are copied from `licenses\nvidia-cuda\` and `licenses\nvidia-cudnn\`. This is runtime infrastructure only; the default archive still contains no ASR model weights.
+
+For a smaller portable archive, opt in with `python scripts\build_release.py --variant slim`; it produces `release\LANlisten-<version>-windows-x64-slim.zip`. Its `cuda\` directory contains only `cublas64_12.dll` and `cublasLt64_12.dll`; cuDNN, CUDA Runtime and NVRTC are not collected there. CTranslate2's own small `cudnn64_9.dll` loader remains under `_internal\ctranslate2\`. This variant has been exercised with real faster-whisper large-v3 CUDA float16 decoding. Other ASR engines, devices, model formats and quantizations are not covered; use the default full variant in those environments. Slim is portable-only and rejects `--installer`.
+
+The spec uses `SPECPATH`, so it builds from wherever you cloned it. When invoking raw PyInstaller instead of the release script, two things bite:
 
 1. `--noconfirm` deletes `dist\LANlisten` wholesale — move `models\` and `cuda\` out first if you
    already have them there.

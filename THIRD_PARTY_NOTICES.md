@@ -2,10 +2,13 @@
 
 LANlisten itself is distributed under the MIT License (see [LICENSE](LICENSE)).
 This file lists the third-party software and machine-learning model weights that
-are redistributed with the Windows build (`dist\LANlisten\`, packaged by
-`installer\LANlisten-Setup-*.exe`).
+are redistributed with the Windows portable ZIP and, when built separately,
+the Inno Setup installer. The default artifacts contain application code,
+license texts and required runtime libraries only; they do **not** contain
+downloadable ASR model weights. See [Bundled model weights](#bundled-model-weights).
 
-Last updated: 2026-12-06 · applies to LANlisten 1.0.0.
+Last updated: 2026-12-16 · applies to LANlisten 1.0.0 and the opt-in packaging
+rules in `LANlisten.spec` / `scripts/build_release.py`.
 
 Versions in the first table are the ones pinned in `requirements.txt`. Transitive
 versions were read from the build environment (CPython 3.12, Windows x64).
@@ -71,6 +74,10 @@ The one-dir build redistributes compiled binaries, not just Python code:
 | `ctranslate2.dll`, `_ext.cp312-win_amd64.pyd` | CTranslate2 4.9.2 | MIT | — |
 | `libiomp5md.dll` | CTranslate2 4.9.2 wheel | Intel OpenMP runtime — **not** covered by CTranslate2's MIT license | Verify Intel's redistributable terms before release. |
 | `cudnn64_9.dll` | CTranslate2 4.9.2 wheel | NVIDIA cuDNN component — **not** covered by CTranslate2's MIT license | Verify NVIDIA's redistributable terms before release. |
+| `cudnn*.dll` (10 files) | nvidia-cudnn-cu12 9.29.0.40 wheel | NVIDIA cuDNN SDK License Agreement | Verbatim text: `licenses\nvidia-cudnn\LICENSE`; packaged in `cuda\`. |
+| `cublas64_12.dll`, `cublasLt64_12.dll`, `nvblas64_12.dll` | nvidia-cublas-cu12 12.9.2.10 wheel | NVIDIA CUDA Toolkit End User License Agreement and supplement | Verbatim text: `licenses\nvidia-cuda\License.txt`; packaged in `cuda\`. |
+| `cudart64_12.dll` | nvidia-cuda-runtime-cu12 12.9.79 wheel | NVIDIA CUDA Toolkit End User License Agreement and supplement | Same verbatim text as the cuBLAS wheel (SHA-256 verified identical); packaged in `cuda\`. |
+| `nvrtc64_120_0.dll`, `nvrtc64_120_0.alt.dll`, `nvrtc-builtins64_129.dll` | nvidia-cuda-nvrtc-cu12 12.9.86 wheel | NVIDIA CUDA Toolkit End User License Agreement and supplement | Same verbatim text as the cuBLAS wheel (SHA-256 verified identical); packaged in `cuda\`. |
 | `onnxruntime.dll`, `onnxruntime_providers_shared.dll` | onnxruntime 1.32.0 | MIT | — |
 | sherpa-onnx native libraries | sherpa-onnx 2.0.3 | Apache-2.0 | — |
 | CPython 3.12 runtime | PyInstaller build | PSF-2.0 | Includes zlib, libffi and (when `ssl` is imported) OpenSSL 3.x — Apache-2.0. |
@@ -78,8 +85,36 @@ The one-dir build redistributes compiled binaries, not just Python code:
 
 ## Bundled model weights
 
-The spec ships only `*.int8.onnx` and `tokens.txt` from each model directory
-(fp16/fp32 weights and bundled `test_wavs` are excluded at build time).
+### Always bundled: Silero VAD runtime asset
+
+`faster_whisper\assets\silero_vad_v6.onnx` (about 1.25 MB, copied to
+`_internal\faster_whisper\assets\silero_vad_v6.onnx`) is part of the
+faster-whisper 1.2.1 wheel, not a user-downloaded ASR model. LANlisten imports
+faster-whisper's VAD; its `vad.py` identifies the code as adapted from
+https://github.com/snakers4/silero-vad and loads this v6 ONNX graph. The upstream
+Silero VAD repository is MIT-licensed; the faster-whisper wrapper is also MIT.
+The texts are shipped as `licenses\silero-vad\LICENSE` and
+`licenses\faster-whisper\LICENSE`. This small speech-activity detector is the
+only model-family ONNX graph in the default build.
+
+PyInstaller also collects onnxruntime's infrastructure DLLs, but the spec
+excludes the `datasets` directory from ONNX Runtime's Python package (those are
+small sample/test graphs, not product models). No Whisper, SenseVoice or
+ja-en/ReazonSpeech inference weights are bundled by default.
+
+### Opt-in only: downloadable ASR weights
+
+The default `LANLISTEN_BUNDLE_MODELS` setting is `0`. The build script sets it
+to `0` explicitly unless `--bundle-models` is supplied, and its archive audit
+rejects every `models-asr` file in a default build. Even on a development
+checkout that already holds weights, a normal build does not copy them.
+
+`LANLISTEN_BUNDLE_MODELS=1` / `--bundle-models` is an explicit, separate build
+variant for the approved SenseVoice files only:
+`models-asr\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17\model.int8.onnx`
+and `tokens.txt`. The fp32/fp16 copies, test audio and ja-en model are never
+read by the spec. An opt-in artifact needs its own legal review and is not the
+default release payload.
 
 | Model directory | License | Obligations |
 |---|---|---|
@@ -104,7 +139,7 @@ The spec ships only `*.int8.onnx` and `tokens.txt` from each model directory
     filled in upstream).
   - §4.2 also revokes the license for public denigration of the model — an
     unusual behavioural clause worth noting for commercial distribution.
-- Practical consequence: the application must display a visible credit such as
+- Practical consequence if that model is redistributed: the application must display a visible credit such as
   "SenseVoice (FunAudioLLM, Alibaba Group)" and must keep the model name
   unchanged (do not rename the bundled directory or the files).
 
@@ -127,7 +162,8 @@ Facts verified in this repository and online on 2026-12-06:
 **Conclusion: the license of the ja-en variant cannot be established from what
 this repository contains.** Until the upstream rights holder confirms it in
 writing, treat these weights as non-redistributable and do not publish an
-installer that ships them.
+artifact that ships them. `LANlisten.spec` and `scripts/build_release.py` never
+collect this directory, including with the SenseVoice opt-in.
 
 ## LGPL components: pystray and libsndfile
 
@@ -142,6 +178,17 @@ a binary that contains them requires:
 3. enabling the recipient to replace the library with a modified version;
 4. providing the corresponding source code, or a written offer to do so.
 
+The release package now includes the actual verbatim texts under `licenses\`:
+
+- `licenses\pystray\COPYING` (GPL-3.0) and `COPYING.LGPL` (LGPL-3.0), copied
+  from the pystray 0.19.5 wheel; LGPL-3.0 incorporates the GPL-3.0 terms.
+- `licenses\libsndfile\COPYING` (LGPL-2.1), copied from soundfile 0.14.0's
+  `_soundfile_data`; `soundfile-LICENSE` retains the wrapper's BSD-3-Clause text.
+- `licenses\faster-whisper\LICENSE` and `licenses\silero-vad\LICENSE` (MIT).
+
+These files are included in the ZIP and in the installer's optional `licenses\*`
+entry. They are unmodified copies. The bundled libraries are used unmodified.
+
 How that maps onto this application:
 
 - **libsndfile** is a standalone DLL loaded at runtime from `_soundfile_data\`.
@@ -155,17 +202,24 @@ How that maps onto this application:
 
 ## Before release
 
-- [ ] Ship the LGPL texts in `licenses\` (`pystray` LGPL-3.0, `libsndfile`
-      LGPL-2.1) — `install.iss` already has an optional `licenses\*` entry.
+- [x] Add the verbatim LGPL/GPL and MIT texts under `licenses\` (must be
+      committed with the release; the build warns if this directory is absent).
 - [ ] Add the SenseVoice credit ("SenseVoice (FunAudioLLM, Alibaba Group)") to the
-      About box / README, and keep the model directory name unchanged.
+      About box / README before any opt-in bundled-model release, and keep the
+      model directory name unchanged. Default artifacts do not contain it.
 - [ ] Confirm the ja-en ReazonSpeech model license with the upstream rights
       holder in writing; until then do not distribute those weights.
 - [ ] Confirm the redistribution terms for `libiomp5md.dll` (Intel OpenMP) and
-      `cudnn64_9.dll` (NVIDIA cuDNN) that the CTranslate2 wheel bundles.
+      the `cudnn64_9.dll` loader that the CTranslate2 wheel bundles. The fuller
+      CUDA/cuDNN runtime staged by `scripts/build_release.py` has its NVIDIA
+      wheel license texts in `licenses\nvidia-cuda\` and `licenses\nvidia-cudnn\`;
+      retaining those texts does not itself establish redistribution permission.
 - [ ] Generate the authoritative component list from the actual build tree
       (e.g. `pip-licenses` over the build environment plus a listing of
       `dist\LANlisten\_internal`), and reconcile it with the tables above.
+- [ ] Run the release workflow's clean-build checks and inspect the final
+      artifacts/checksums. Creating these packaging assets does not itself
+      publish or certify any ZIP or installer.
 - [ ] Note: `av` (PyAV) was removed from `requirements.txt` and the spec on
       2026-12-06, so no PyAV or FFmpeg binaries are redistributed any more.
 

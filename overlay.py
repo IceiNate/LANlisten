@@ -351,6 +351,7 @@ class SubtitleOverlay:
         self._rlock = threading.RLock()
         self._orig = ""
         self._trans = ""
+        self._speaker = ""
         self._prov = False
         self._committed = 0
         self._history: list[tuple[str, str]] = []
@@ -400,10 +401,11 @@ class SubtitleOverlay:
         self.hwnd = None
 
     def set_subtitle(self, original: str, translation: str, provisional: bool = False,
-                     committed_len: int = 0):
+                     committed_len: int = 0, speaker: str = ""):
         with self._lock:
             self._orig = original or ""
             self._trans = translation or ""
+            self._speaker = speaker or ""
             self._prov = provisional
             # The first committed_len chars of the original are the "confirmed prefix": draw them
             # in a bright color, and they are not rewritten afterwards
@@ -416,6 +418,7 @@ class SubtitleOverlay:
         with self._lock:
             self._orig = ""
             self._trans = ""
+            self._speaker = ""
             self._committed = 0
             self._dirty = True
         self._alpha_target = 1.0 if self._adjust else 0.0
@@ -749,6 +752,7 @@ class SubtitleOverlay:
         with self._lock:
             orig, trans, prov = self._orig, self._trans, self._prov
             committed = self._committed
+            speaker = self._speaker
         if not prov:
             committed = len(orig)      # for a final line, all original text counts as confirmed
 
@@ -756,6 +760,10 @@ class SubtitleOverlay:
         mode = display_mode(self.cfg)
         want_orig = mode in ("both", "orig")
         want_trans = mode in ("both", "trans")
+        if speaker and orig and want_orig and not prov:
+            prefix = f"{speaker}  "
+            orig = prefix + orig
+            committed = len(orig)
         if not orig and not trans:
             if not adjust:
                 return Image.new("RGBA", (2, 2), (0, 0, 0, 0))

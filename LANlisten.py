@@ -39,14 +39,16 @@ _safe_stdio()
 
 
 import config as C
-from asr_router import AsrRouter
+from asr_router import AsrRouter, ModelNotInstalledError
 from capture import LoopbackCapture, list_loopback_devices, list_mic_devices
 from hot import Replacer
 from norm import apply as tidy_text
 from mt import Ctx, LocalTranslator, clean_out, is_junk, load_token, make_translator
 from overlay import SubtitleOverlay, display_mode
 from liveview import LiveView
+from live_features import LiveFeatures
 import obs
+import terms as glossary_file
 from vadseg import SileroSegmenter
 
 DBG = bool(os.environ.get("LANLISTEN_DEBUG"))
@@ -126,7 +128,8 @@ def _cue_state(path) -> tuple[int, float]:
 class Pipeline:
     """System audio → segmentation → Whisper → translation → subtitle overlay."""
 
-    def __init__(self, cfg: dict, overlay: SubtitleOverlay, on_state=None, on_seg=None):
+    def __init__(self, cfg: dict, overlay: SubtitleOverlay, on_state=None, on_seg=None,
+                 glossary: glossary_file.Glossary | None = None):
         self.cfg = cfg
         self.overlay = overlay
         self.on_state = on_state
@@ -146,6 +149,8 @@ class Pipeline:
                                    partial_min_growth_s=self.partial_min_growth_s)
         self.asr: Asr | None = None
         self.translator: Translator | None = None
+        # App 持有同一对象并交给面板：保存术语后 invalidate，下一条字幕直接读新文件
+        self.glossary = glossary or glossary_file.Glossary(glossary_file.terms_path(self.cfg))
         self.ctx = Ctx()
         try:
             self.token = load_token(self.cfg)
@@ -198,12 +203,19 @@ class Pipeline:
         # 字幕目录建不出来（权限/磁盘满）时置真：之后不再每句按新时间戳重试建目录
         self._session_failed = False
         self.live: LiveView | None = None
+        # Optional streaming ASR / speaker labels / searchable subtitle library
+        self.features = LiveFeatures(self.cfg)
         # OBS 干净字幕源（obs.py）：状态一直在，HTTP 服务按配置起停
         self.obs_state = obs.ObsState()
         self.obs_server: obs.ObsServer | None = None
         self.exit_after_file = False
         self.cap: LoopbackCapture | None = None
         self._feeder = None
+        self._asr_thread: threading.Thread | None = None
+        self._asr_done = threading.Event()
+        # Bumped whenever queued audio becomes stale (pause / clear).  An item
+        # already being decoded is discarded at the next epoch check.
+        self._asr_epoch = 0
         self.paused = False
         self._dbg_frames = os.environ.get("LANLISTEN_DEBUG_FRAMES") or None
         self._dbg_n = 0
@@ -240,6 +252,7 @@ class Pipeline:
             print(f"[boot] 加载识别引擎（{self.asr.pick()}）...", flush=True)
             self.asr.warmup()
             print(f"[boot] 识别引擎就绪 {self.asr.engine}", flush=True)
+            self.features.warm(self.asr)
 
             _backend = str(self.cfg.get("mt_backend") or "local").lower()
             _tip = "LANlisten · 正在唤醒本地模型…" if _backend == "local" else "LANlisten · 正在连接翻译服务…"
@@ -249,7 +262,8 @@ class Pipeline:
             threading.Thread(target=self._mt_worker, daemon=True).start()
             self.mt_ready.wait(20)
 
-            threading.Thread(target=self._asr_worker, daemon=True).start()
+            self._asr_thread = threading.Thread(target=self._asr_worker, daemon=True)
+            self._asr_thread.start()
             threading.Thread(target=self._idle_watch, daemon=True).start()
 
             if file_path:
@@ -264,6 +278,14 @@ class Pipeline:
 
             self.overlay.clear()
             self._state("running")
+        except ModelNotInstalledError as e:
+            # Missing weights are the normal first run of a model-free build,
+            # not an unhandled Python crash. Keep an actionable single line
+            # (no scary traceback in the durable log); the library wizard in
+            # the tray/panel remains available for installing and applying it.
+            print(f"[boot] 未找到语音模型：{e} 请在“硬件与模型…”中补齐并应用，然后重启。", flush=True)
+            self._state("error", str(e))
+            self.overlay.set_subtitle("", f"启动失败：{e}", provisional=True)
         except Exception as e:  # noqa: BLE001
             import traceback
 
@@ -428,10 +450,13 @@ class Pipeline:
         self.paused = paused
         if paused:
             self.seg.reset()
+            self.features.reset_stream()
+            self._drop_all_queued_asr()
             self.overlay.clear()
             self.obs_state.clear()
             print("[ui] 已暂停", flush=True)
         else:
+            self.features.warm(self.asr)
             self.last_partial_src = ""
             self.last_final_src = ""
             self._utt_committed = ""
@@ -440,6 +465,8 @@ class Pipeline:
             print("[ui] 继续监听", flush=True)
 
     def clear_subtitle(self):
+        self.features.reset_stream()
+        self.features.warm(self.asr)
         self.overlay.clear()
         self.obs_state.clear()
         self.last_partial_src = ""
@@ -471,6 +498,11 @@ class Pipeline:
             new.start()
             if not new.started.wait(6.0):
                 raise RuntimeError(getattr(new, "err", "") or "采集未就绪")
+            # The new device is a new acoustic stream.  Do not let the decoder
+            # align its first samples against the previous microphone's tail.
+            self.features.reset_stream()
+            self._drop_all_queued_asr()
+            self.features.warm(self.asr)
             print(f"[capture] 麦克风设置已生效：mode={self.cfg.get('mic_mode') or 'off'} "
                   f"device={self.cfg.get('mic_device') or '默认'} "
                   f"gain={self.cfg.get('mic_gain') or 1.0}", flush=True)
@@ -491,7 +523,13 @@ class Pipeline:
             self.cfg["lang"] = new
             v = None if new in (None, "auto") else new
             if self.asr is not None and v != self.asr.lang:
+                # Release the streaming decoder before routing: while attached
+                # it owns Whisper's raw model and the router must not evict it
+                # underneath a live decoder. Reattach only if the new route
+                # still uses Whisper.
+                self.features.reset_stream()
                 self.asr.set_lang(v)
+                self.features.warm(self.asr)
                 self.last_partial_src = ""
                 self.last_final_src = ""
                 self._utt_committed = ""
@@ -566,11 +604,22 @@ class Pipeline:
             except queue.Full:
                 pass
 
+    def _drop_all_queued_asr(self):
+        """Discard queued audio from before a pause/clear boundary."""
+        self._asr_epoch += 1
+        while True:
+            try:
+                self.asr_q.get_nowait()
+                self.dropped += 1
+            except queue.Empty:
+                break
+
     def _submit(self, kind, audio):
         if kind == "partial":
             self._drop_pending_partials()
+        epoch = self._asr_epoch
         try:
-            self.asr_q.put_nowait((kind, audio, time.perf_counter()))
+            self.asr_q.put_nowait((kind, audio, time.perf_counter(), epoch))
         except queue.Full:
             try:
                 self.asr_q.get_nowait()
@@ -578,19 +627,29 @@ class Pipeline:
             except queue.Empty:
                 pass
             try:
-                self.asr_q.put_nowait((kind, audio, time.perf_counter()))
+                self.asr_q.put_nowait((kind, audio, time.perf_counter(), epoch))
             except queue.Full:
                 pass
 
     # ---------------- ASR ----------------
     def _asr_worker(self):
-        while not self._stop.is_set():
+        while True:
+            # Let a final flushed by stop() through, then retire once the queue
+            # is empty.  Waiting on an Event rather than polling the stop flag
+            # closes the race where the worker exits just before the flush.
+            if self._asr_done.is_set() and self.asr_q.empty():
+                break
             try:
-                kind, audio, t_recv = self.asr_q.get(timeout=0.5)
+                item = self.asr_q.get(timeout=0.1)
             except queue.Empty:
                 continue
+            kind, audio, t_recv = item[:3]
+            epoch = item[3] if len(item) > 3 else self._asr_epoch
+            if epoch != self._asr_epoch:
+                self.dropped += 1
+                continue
             try:
-                self._handle(kind, audio, t_recv)
+                self._handle(kind, audio, t_recv, epoch)
             except Exception as e:  # noqa: BLE001
                 print(f"[asr] 异常: {e}", flush=True)
 
@@ -612,12 +671,50 @@ class Pipeline:
             print(f"[mt] target_langs 最多显示两种译文，已忽略 {out[2:]}", flush=True)
         return out[:2]
 
-    def _handle(self, kind, audio, t_recv):
+    def _handle(self, kind, audio, t_recv, epoch=None):
+        """Draft with streaming ASR when enabled; finalise with whole-slice ASR.
+
+        Streaming output is always a draft, including its ``is_final`` events.
+        The latter only mean that decoder's own rolling window ended; promoting
+        their greedy text to the durable subtitle would bypass the router's
+        normal whole-sentence decode and lower final quality.
+        """
         if self.asr is None:
             return
+        if epoch is None:
+            epoch = self._asr_epoch
+        if self.features.mode in ("on", "true", "1", "yes", "whisper", "auto", "sherpa"):
+            t0 = time.perf_counter()
+            updates = self.features.feed(kind, audio)
+            if updates is not None:
+                if epoch != self._asr_epoch:
+                    return
+                lang = self.features.detected_lang
+                if lang == "auto":
+                    lang = None
+                for update in updates:
+                    confirmed_len = getattr(update, "committed_len", len(update.stable_text))
+                    bright = update.stable_text[:confirmed_len]
+                    self._consume_asr(
+                        "partial", audio, t_recv,
+                        {
+                            "text": update.text,
+                            "_stable": bright,
+                            "lang": lang,
+                            "ms": (time.perf_counter() - t0) * 1000.0,
+                        },
+                    )
+                if kind == "final":
+                    res = self.asr.transcribe(audio, partial=False)
+                    if epoch == self._asr_epoch and res:
+                        self._consume_asr("final", audio, t_recv, res)
+                return
         res = self.asr.transcribe(audio, partial=(kind == "partial"))
-        if not res:
+        if not res or epoch != self._asr_epoch:
             return
+        self._consume_asr(kind, audio, t_recv, res)
+
+    def _consume_asr(self, kind, audio, t_recv, res):
         text = clean_out(res.get("text") or "")
         if not text or is_junk(text):
             return
@@ -645,6 +742,15 @@ class Pipeline:
                 # restores the two-colour split without ever letting text go backwards.
                 self._utt_committed = _lcp(self._utt_committed, text)
                 self._utt_last_hyp = text
+        stable_raw = res.get("_stable")
+        stable = ""
+        if kind == "partial" and stable_raw is not None:
+            stable = clean_out(str(stable_raw))
+            if (self.normalize_numbers or self.ja_punctuate) and stable:
+                stable = tidy_text(stable, res.get("lang") or self.cfg.get("lang") or "",
+                                   numbers=self.normalize_numbers, punctuate_ja=self.ja_punctuate)
+            if self.replacer.active and stable:
+                stable = self.replacer.apply(stable)
         if not text or is_junk(text):
             return
 
@@ -652,15 +758,27 @@ class Pipeline:
         orig_only = display_mode(self.cfg) == "orig"
 
         if kind == "partial":
-            if text == self.last_partial_src or text == self.last_final_src:
+            same_draft = text == self.last_partial_src
+            if text == self.last_final_src:
+                return
+            # A streaming baseline can stay character-for-character identical
+            # while its hold-back finishes and more of the prefix turns bright.
+            # Repaint that change, but do not re-run recognition statistics or
+            # draft translation for text the user already saw.
+            if same_draft and len(stable) <= len(self._utt_committed):
                 return
             if len(_norm(text)) < self.min_partial_chars:
                 return
             # Stable prefix: only the common prefix with the previous frame's hypothesis counts as confirmed.
             # The confirmed part only ever grows and is never rewritten; everything else may change each frame.
-            lcp = _lcp(self._utt_last_hyp, text)
-            if len(lcp) > len(self._utt_committed):
-                self._utt_committed = lcp
+            if stable and text.startswith(stable):
+                # Stream ASR already tells us which prefix is stable; never
+                # mark the changing provisional suffix as committed.
+                self._utt_committed = stable if len(stable) >= len(self._utt_committed) else self._utt_committed
+            else:
+                lcp = _lcp(self._utt_last_hyp, text)
+                if len(lcp) > len(self._utt_committed):
+                    self._utt_committed = lcp
             if not text.startswith(self._utt_committed):
                 self._utt_committed = _lcp(self._utt_committed, text)
             self._utt_last_hyp = text
@@ -678,7 +796,7 @@ class Pipeline:
                 self._push_stat("partial_gap", now - self._last_partial_emit)
             self._last_partial_emit = now
             # Don't translate mid-sentence: saves tokens, keeps the translation stable, no latency cost
-            if orig_only or not self.cfg.get("translate_partial", False):
+            if same_draft or orig_only or not self.cfg.get("translate_partial", False):
                 return
         else:
             if text == self.last_final_src:
@@ -689,27 +807,31 @@ class Pipeline:
             self._utt_last_hyp = ""
             self.stats["seg"] += 1
             self._push_stat("asr", res["ms"])
+            self.features.label_for(self.stats["seg"], audio)
 
         lang = res.get("lang") or self.cfg.get("lang") or "en"
         dur = (len(audio) / 16000.0) if (kind == "final" and audio is not None) else 0.0
         if orig_only:
             # Source-only mode: show and save straight away, no translation request
-            self._emit_final(text, "", lang, t_recv, res["ms"], 0.0, dur)
+            self._emit_final(text, "", lang, t_recv, res["ms"], 0.0, dur, seq=self.stats["seg"])
             return
+        seq = self.stats["seg"] if kind == "final" else None
         self.mt_loop.call_soon_threadsafe(
-            self._mt_enqueue, (kind, text, lang, t_recv, res["ms"], dur)
+            self._mt_enqueue, (kind, text, lang, t_recv, res["ms"], dur, seq)
         )
 
     # ---------------- Translation scheduling ----------------
     def _mt_enqueue(self, item):
-        kind, text, lang, t_recv, asr_ms, dur = item
+        if len(item) == 6:
+            item = (*item, None)
+        kind, text, lang, t_recv, asr_ms, dur, seq = item
         norm = _norm(text)
 
         if kind == "final" and self._last_mt is not None and self._last_mt[0] == norm:
             with self._pend_lock:
                 self._pending = None
             self._reused += 1
-            self._emit_final(text, self._last_mt[1], lang, t_recv, asr_ms, mt_ms=0.0, dur=dur)
+            self._emit_final(text, self._last_mt[1], lang, t_recv, asr_ms, mt_ms=0.0, dur=dur, seq=seq)
             return
 
         with self._pend_lock:
@@ -749,11 +871,11 @@ class Pipeline:
                 self._cur_task = None
                 self._cur_item = None
 
-    async def _do_translate(self, kind, text, lang, t_recv, asr_ms, dur=0.0):
+    async def _do_translate(self, kind, text, lang, t_recv, asr_ms, dur=0.0, seq=None):
         if self.translator is None:
             # 翻译后端没起来（最常见的是 ollama 不在）时以前直接 return：这句既不
             # 显示也不落盘，用户看到的就是"一直没识别出东西"。
-            self._show_source_only(kind, text, lang, t_recv, asr_ms, dur)
+            self._show_source_only(kind, text, lang, t_recv, asr_ms, dur, seq=seq)
             return
         if DBG:
             print(f"[dbg] MT <<{text}>> lang={lang} asr={asr_ms:.0f}ms", flush=True)
@@ -773,27 +895,27 @@ class Pipeline:
             if out is None and not self._mt_err_notified:
                 self._mt_err_notified = True
                 self._state("error", "[mt] 翻译失败，字幕只显示原文")
-            self._show_source_only(kind, text, lang, t_recv, asr_ms, dur)
+            self._show_source_only(kind, text, lang, t_recv, asr_ms, dur, seq=seq)
             return
         self._last_mt = (_norm(text), out)
         if DBG:
             print(f"[dbg] MT => {out!r} ({mt_ms:.0f}ms)", flush=True)
 
         if kind == "final":
-            self._emit_final(text, out, lang, t_recv, asr_ms, mt_ms, dur)
+            self._emit_final(text, out, lang, t_recv, asr_ms, mt_ms, dur, seq=seq)
         else:
             self.overlay.set_subtitle(text, out, provisional=True)
             self._obs_push("partial", text, out)
 
-    def _show_source_only(self, kind, text, lang, t_recv, asr_ms, dur=0.0):
+    def _show_source_only(self, kind, text, lang, t_recv, asr_ms, dur=0.0, seq=None):
         """Translation unavailable: show and save the original instead of dropping it."""
         if kind == "final":
-            self._emit_final(text, "", lang, t_recv, asr_ms, 0.0, dur)
+            self._emit_final(text, "", lang, t_recv, asr_ms, 0.0, dur, seq=seq)
         else:
             self.overlay.set_subtitle(text, "", provisional=True)
             self._obs_push("partial", text, "")
 
-    def _emit_final(self, text, out, lang, t_recv, asr_ms, mt_ms, dur=0.0):
+    def _emit_final(self, text, out, lang, t_recv, asr_ms, mt_ms, dur=0.0, seq=None):
         if out and self.ctx:
             self.ctx.push(text, out)
         # What goes into history is the previous sentence; the current one stays highlighted so it doesn't show twice
@@ -813,10 +935,17 @@ class Pipeline:
               flush=True)
         if DBG:
             print(f"[dbg] {text}" + (f"   =>   {out}" if out else ""), flush=True)
-        self.overlay.set_subtitle(text, out, provisional=False)
+        speaker_display = self.features.speaker_for(seq)[1]
+        self.overlay.set_subtitle(text, out, provisional=False, speaker=speaker_display)
         self._obs_push("final", text, out)
         self._save_transcript(lang, text, out)
         self._save_cues(lang, text, out, t_recv, dur)
+        if seq is None:
+            seq = self.stats["seg"]
+        self.features.record_final(
+            seq, self.session_dir, lang, text, out,
+            end_s=t_recv - self._t0, dur_s=dur,
+        )
         self._last_show = time.perf_counter()
         if self.on_seg:
             try:
@@ -932,7 +1061,7 @@ class Pipeline:
             self.ctx = Ctx()
 
             async def runner():
-                self.translator = make_translator(self.cfg, self.token)
+                self.translator = make_translator(self.cfg, self.token, glossary=self.glossary)
                 await self.translator.__aenter__()
                 asyncio.ensure_future(self._mt_consumer())
                 self.mt_ready.set()
@@ -1020,7 +1149,8 @@ class Pipeline:
         if left is None:
             return
         try:
-            _kind, text, lang, t_recv, asr_ms, dur = left
+            _kind, text, lang, t_recv, asr_ms, dur = left[:6]
+            _seq = left[6] if len(left) > 6 else None
         except (TypeError, ValueError):
             return
         if _kind != "final":
@@ -1029,7 +1159,7 @@ class Pipeline:
             return
         print("[app] 退出前仍有句子未译完，先按原文写入字幕文件", flush=True)
         try:
-            self._emit_final(text, "", lang, t_recv, asr_ms, 0.0, dur)
+            self._emit_final(text, "", lang, t_recv, asr_ms, 0.0, dur, seq=_seq)
         except Exception as e:  # noqa: BLE001
             print(f"[app] 补写失败: {e}", flush=True)
 
@@ -1044,6 +1174,32 @@ class Pipeline:
         try:
             if self._feeder is not None:
                 self._feeder.join(timeout=0.3)
+        except Exception:  # noqa: BLE001
+            pass
+        # Finish the sentence that was still in the VAD segmenter.  Its whole
+        # slice goes through the authoritative offline decoder above.
+        try:
+            if not self.paused and getattr(self, "seg", None) is not None:
+                tail = self.seg.flush()
+                if tail is not None and len(tail) > 0:
+                    self._submit("final", tail)
+        except Exception as e:  # noqa: BLE001
+            print(f"[asr] 退出前收尾失败: {e}", flush=True)
+        try:
+            self._asr_done.set()
+            t = getattr(self, "_asr_thread", None)
+            if t is not None and t is not threading.current_thread():
+                t.join(timeout=30.0)
+                if t.is_alive():
+                    print("[asr] 等待尾部识别超时", flush=True)
+            # Translation enqueue is posted to the event loop from the ASR
+            # thread; a round trip guarantees the final has become _pending
+            # before _drain_pending decides there is nothing left to wait for.
+            loop = getattr(self, "mt_loop", None)
+            if loop is not None and not loop.is_closed():
+                synced = threading.Event()
+                loop.call_soon_threadsafe(synced.set)
+                synced.wait(timeout=1.0)
         except Exception:  # noqa: BLE001
             pass
         # Audio is stopped, so the queue can only shrink: let the last translations land,
@@ -1070,6 +1226,12 @@ class Pipeline:
                   f"  草稿ASR均值={np.mean(pd):.0f}ms  max={max(pd):.0f}ms", flush=True)
         if self.replacer.active:
             print(f"[hot] 本次统计：{self.replacer.summary()}", flush=True)
+        # Drop the streaming decoder's model reference before asking the router
+        # to unload; otherwise the pinned engine cannot actually leave VRAM.
+        try:
+            self.features.close()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             if getattr(self, "asr", None) is not None:
                 self.asr.unload_all()
@@ -1131,9 +1293,15 @@ class _Null:
 
 
 def _redirect_log():
-    # With a real console (launched from the command line), don't write to a file
-    if sys.stdout is not None and sys.stderr is not None:
-        return None
+    # A real console (launched from cmd/PowerShell) keeps its own output.
+    # Redirected pipes/files are not a console: without this distinction,
+    # launching from CI or a shortcut with redirected stdio suppresses the
+    # durable %APPDATA%\LANlisten\LANlisten.log entirely.
+    try:
+        if sys.stdout is not None and sys.stderr is not None and sys.stdout.isatty() and sys.stderr.isatty():
+            return None
+    except (AttributeError, OSError, ValueError):
+        pass
     try:
         p = C.log_path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -1158,6 +1326,8 @@ class App:
     def __init__(self, cfg: dict, args):
         self.cfg = cfg
         self.args = args
+        # build_ui 先于 Pipeline 创建；面板保存术语时要能失效翻译线程正在用的同一份缓存
+        self.glossary = glossary_file.Glossary(glossary_file.terms_path(self.cfg))
         self.quit_evt = threading.Event()
         self.overlay: SubtitleOverlay | None = None
         self.pipeline: Pipeline | None = None
@@ -1166,6 +1336,8 @@ class App:
         self.hotkeys = None
         self._save_timer = None
         self._save_lock = threading.Lock()
+        self._library_window = None
+        self._setup_dialog = None
 
     # ---- Persistence ----
     def save_now(self):
@@ -1278,6 +1450,8 @@ class App:
             on_transcripts=self.open_transcripts,
             on_live=self.open_live_text,
             on_obs=self.copy_obs_url,
+            on_library=self.open_library,
+            on_setup=self.open_model_setup,
             state="boot",
             # 托盘「清空日志」菜单项（tray.py 支持后自动接上）
             **_optional_kw(Tray, "on_clear_log", self.clear_log),
@@ -1290,12 +1464,74 @@ class App:
         try:
             from panel import Panel
 
-            self.panel = Panel(on_change=self.on_settings, on_adjust=self.toggle_adjust)
+            self.panel = Panel(on_change=self.on_settings, on_adjust=self.toggle_adjust,
+                               on_terms=self.glossary.invalidate,
+                               on_library=self.open_library, on_setup=self.open_model_setup)
             self.panel.start()
             self.panel.sync(self.cfg)
         except Exception as e:  # noqa: BLE001
             print(f"[ui] 设置面板不可用: {e}", flush=True)
             self.panel = None
+
+    def open_library(self):
+        """Open the local subtitle library. May be called from tray or Tk."""
+        if not self.panel:
+            return
+        self.panel.post(self._show_library)
+
+    def _show_library(self):
+        if not self.pipeline:
+            return
+        win = self._library_window
+        try:
+            if win is not None and win.winfo_exists():
+                win.deiconify()
+                win.lift()
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        lib = self.pipeline.features.library_for_ui()
+        if lib is None:
+            return
+        from library_ui import open_library_window
+
+        def closed():
+            self._library_window = None
+
+        self._library_window = open_library_window(
+            self.panel.root, lib, on_close=closed)
+
+    def open_model_setup(self):
+        if not self.panel:
+            return
+        self.panel.post(self._show_model_setup)
+
+    def _show_model_setup(self):
+        win = self._setup_dialog
+        try:
+            if win is not None and win.winfo_exists():
+                win.deiconify()
+                win.lift()
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        from model_setup_ui import ModelSetupDialog
+        self._setup_dialog = ModelSetupDialog(
+            self.panel.root, self.cfg, on_apply=self.apply_hardware_profile,
+            on_close=lambda: setattr(self, "_setup_dialog", None))
+
+    def apply_hardware_profile(self, profile_cfg: dict):
+        """Persist a wizard-selected hardware route; takes effect next launch."""
+        keys = ("ollama_model", "ollama_num_ctx", "device", "asr_engine",
+                "asr_max_engines", "hardware_profile", "asr_strategy", "asr_model",
+                "asr_compute_type", "asr_cpu_threads", "asr_model_dir")
+        for key in keys:
+            if key in profile_cfg:
+                self.cfg[key] = profile_cfg[key]
+        self.save_now()
+        if self.panel:
+            self.panel.sync(self.cfg)
+        print(f"[hardware] 已保存配置档 {self.cfg.get('hardware_profile')}；重启后生效", flush=True)
 
     def open_log(self):
         try:
@@ -1459,7 +1695,8 @@ class App:
         self.build_ui()
 
         self.pipeline = Pipeline(self.cfg, self.overlay,
-                                 on_state=self.on_state, on_seg=self.on_seg)
+                                 on_state=self.on_state, on_seg=self.on_seg,
+                                 glossary=self.glossary)
         # 启动前清一次过期会话目录；放在主线程，避免和 _boot 线程里的落盘抢目录
         self._prune_transcripts()
         self.pipeline.boot(file_path=self.args.file, speed=self.args.speed)

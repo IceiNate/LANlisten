@@ -111,6 +111,32 @@ DEFAULTS = {
     "mic_gain": 1.0,
     "asr_engine": "auto",
     "asr_max_engines": 2,      # 常驻 ASR 引擎上限，超出按 LRU 卸载（1~4）
+    # Persisted by the hardware/model setup wizard.  Empty/0 values mean
+    # "keep the built-in route" so existing installations keep their behaviour.
+    "hardware_profile": "",
+    "asr_strategy": "",
+    "asr_model": "large-v3",
+    "asr_model_dir": "",
+    "asr_compute_type": "",
+    "asr_cpu_threads": 0,
+    # Streaming draft preview: "off" keeps whole-slice ASR; "whisper" reuses the
+    # resident Whisper weights via LocalAgreement; "sherpa" uses a separate
+    # sherpa-onnx streaming model directory configured below.
+    "streaming_asr": "whisper",
+    # 0 = automatic: 250 ms for small, 500 ms for medium/turbo, 750 ms for
+    # large-v3.  Growing-buffer decodes every 250 ms cannot keep up with
+    # large-v3 on the reference laptop GPU (measured RTF 1.32-1.44).
+    "streaming_step_ms": 0,
+    "sherpa_stream_model_dir": "",
+    # Optional, best-effort speaker labels. Model files are never bundled here.
+    "speaker_labels": True,
+    "speaker_model_path": "",
+    "speaker_models_dir": "",
+    # Additional local searchable transcript copy. It writes only when both
+    # this and save_transcript are true; the latter is the master switch.
+    # Path blank = %APPDATA%\LANlisten\library.sqlite3; no audio is stored.
+    "subtitle_library": True,
+    "subtitle_library_path": "",
     # Translation backend: "local" = Ollama on this machine (fast, offline),
     # "cloud" = any Anthropic-Messages-compatible endpoint you configure below.
     "mt_backend": "local",
@@ -123,6 +149,8 @@ DEFAULTS = {
     "ollama_num_ctx": 0,
     # 是否把前面几句的原文+译文作为参考一起发给翻译模型：关闭后 prompt 更短，术语一致性略降
     "mt_send_context": True,
+    # 用户术语表的路径；留空使用 %APPDATA%\LANlisten\terms.txt（设置面板可编辑）
+    "glossary_file": "",
     # Max lines each for source/translation (1~12). Larger = long-text mode, smaller = single-line compact
     "max_lines": 2,
     # How many history subtitle lines to keep (0 = off). 1~8, older lines fade more

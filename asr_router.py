@@ -27,6 +27,10 @@ SR = 16000
 DEFAULT_MAX_ENGINES = 2
 
 
+class ModelNotInstalledError(RuntimeError):
+    """No local ASR weights were found; the user needs the model wizard."""
+
+
 class _Entry:
     """One resident engine plus its bookkeeping for the LRU pool."""
 
@@ -89,15 +93,23 @@ class AsrRouter:
         if kind == "whisper":
             from asr import Asr
 
-            model_dir = C.find_model_dir(self.cfg)
+            model_dir = self.cfg.get("asr_model_dir") or C.find_model_dir(self.cfg)
             if not model_dir:
-                raise RuntimeError(
+                raise ModelNotInstalledError(
                     "找不到 whisper large-v3 模型目录。\n"
-                    "请把 models 文件夹放到 exe 同级，或用 config 里的 model_dir 指定。"
+                    "请把 models 文件夹放到 exe 同级，或用 config 里的 model_dir 指定；"
+                    "也可从托盘/面板的“硬件与模型…”补齐。"
                 )
             if self.verbose:
                 print(f"[asr] whisper 模型 {model_dir}", flush=True)
-            impl = Asr(model_dir, lang=self.lang, device=self.device)
+            compute = str(self.cfg.get("asr_compute_type") or
+                          ("float16" if self.device == "cuda" else "int8"))
+            try:
+                threads = max(1, int(self.cfg.get("asr_cpu_threads") or 6))
+            except (TypeError, ValueError):
+                threads = 6
+            impl = Asr(model_dir, lang=self.lang, device=self.device,
+                       compute_type=compute, cpu_threads=threads)
         else:
             from asr_sherpa import SherpaAsr
 

@@ -1,0 +1,110 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  unit:
+    name: Unit tests (Windows, Python 3.12)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      LANLISTEN_BUNDLE_MODELS: "0"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install pinned test and build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest pyinstaller==6.22.3
+      - name: Compile packaging scripts and validate workflow YAML
+        run: |
+          python -m py_compile scripts/build_release.py scripts/check_dist.py scripts/smoke_portable.py
+          python -c "import pathlib, yaml; files = sorted(pathlib.Path('.github/workflows').glob('*.yml')); assert files; [yaml.safe_load(p.read_text(encoding='utf-8')) for p in files]; print('Parsed workflow files:', len(files))"
+      - name: Check curated tests are present
+        run: |
+          # tests/ is ignored locally: never let a green no-tests run pass CI.
+          if (-not (Test-Path -LiteralPath 'tests' -PathType Container)) {
+            throw 'tests/ was not collected. Track the curated unit tests (git add -f) before enabling CI.'
+          }
+          $collected = @(Get-ChildItem -LiteralPath 'tests' -Recurse -File -Filter 'test_*.py')
+          if ($collected.Count -eq 0) {
+            throw 'No tracked tests/test_*.py files found. CI will not report a vacuous pass.'
+          }
+          Write-Host "Found $($collected.Count) test modules before pytest collection."
+      - name: Run offline unit tests (models not required)
+        run: python -m pytest -q -p no:cacheprovider --junitxml=pytest-results.xml
+      - name: Upload unit test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report-${{ github.run_id }}
+          path: pytest-results.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  package:
+    name: Portable package smoke (no bundled ASR models)
+    needs: unit
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      LANLISTEN_BUNDLE_MODELS: "0"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install pinned dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller==6.22.3
+      - name: Build clean portable ZIP and verify default exclusions
+        run: python scripts/build_release.py
+      - name: Audit portable ZIP independently
+        run: python scripts/check_dist.py release
+      - name: Smoke-launch extracted portable ZIP without models
+        run: python scripts/smoke_portable.py release
+      - name: Upload checked preview package and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: LANlisten-windows-preview-${{ github.run_id }}
+          path: |
+            release/*.zip
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7

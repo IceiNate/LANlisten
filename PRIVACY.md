@@ -51,9 +51,21 @@ switch — so "off" did not mean off, and this page promised otherwise. That is
 fixed. `save_subtitle_file` still turns the two subtitle files off on their own;
 you no longer need two switches to write nothing.
 
+The local subtitle library (`subtitle_library`, default `true`) imports each
+finalised sentence into `%APPDATA%\LANlisten\library.sqlite3` (or
+`subtitle_library_path`). It is a **second copy**, with timestamps, edit history
+and optional speaker labels, not a replacement for the transcript folder. It
+stores no audio. It writes only while `save_transcript` is also true;
+`save_transcript = false` stops both the five files above and new library rows.
+Turning `subtitle_library` off stops new rows but leaves an existing library
+readable and editable. Delete a session in the library window to remove it from
+the database, or close the app and delete the database file to remove the whole
+library. Clearing `transcripts\` does not clear this database.
+
 `ask_keep_transcript` controls whether you are asked, on exit, to keep or delete
-the folder for that run. These are ordinary files in your user profile — they
-are not encrypted, and anything that can read your profile can read them.
+the folder for that run. These ordinary files and the subtitle library are in
+your user profile — they are not encrypted, and anything that can read your
+profile can read them.
 
 ## Logs
 
@@ -89,7 +101,8 @@ cleaning up before handing the machine to someone else, do both.
 
 ## What can leave the machine
 
-Exactly one thing, and only if you turn it on: **text**, and only while the
+For recognised speech, exactly one thing can leave the machine, and only if you
+turn it on: **text**, and only while the
 cloud translation backend is active — `mt_backend` set to `"cloud"` *and*
 credentials configured. The request body is built in `mt.py::_payload` and
 contains:
@@ -127,10 +140,16 @@ first and then `~/.lanlisten/credentials` for a `token: ...` line. Both are your
 own files and neither is created by this project — if you write that file,
 remember it holds a live credential.
 
-Two other outbound calls exist and both are manual:
+Model setup is the other outbound path, and it is manual too:
 
 - `download_models.py` fetches model files from `huggingface.co` and
   `github.com/k2-fsa/sherpa-onnx/releases`. It runs only when you run it.
+- The tray/panel **硬件与模型…** wizard scans the hardware and local files
+  without downloading. Clicking **补齐缺失模型并应用** sends the selected
+  Ollama tag to your loopback Ollama service for a pull (Ollama fetches the
+  weights), and fetches missing ASR files from Hugging Face or GitHub releases.
+  It sends model identifiers, not audio or subtitles, and never starts or stops
+  Ollama. Speaker-label models are not downloaded or bundled by this wizard.
 - Nothing else. There is no telemetry, no analytics SDK, no crash reporter, and
   no update check — `grep` for a metrics endpoint and you will not find one.
 

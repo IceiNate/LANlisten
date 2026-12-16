@@ -1,0 +1,192 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag v<SemVer> whose commit should be tested and released'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Never cancel a build/release halfway or publish two releases at once.
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    name: Test, build and publish Windows artifacts
+    runs-on: windows-latest
+    timeout-minutes: 55
+    permissions:
+      contents: write
+    env:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      LANLISTEN_BUNDLE_MODELS: "0"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      # The first checkout supplies authenticated repository metadata. It is
+      # not used to build a manual dispatch: resolve the tag before checkout.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and verify the requested release tag
+        id: release_ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:DISPATCH_TAG.Trim() } else { $env:GITHUB_REF_NAME }
+          if ($tag -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
+            throw "Release tag must be v<SemVer>; refusing to publish $tag"
+          }
+          $version = $Matches[1]
+          git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
+          if ($LASTEXITCODE -ne 0) { throw "Tag $tag does not exist on origin. Push the intended commit first." }
+          $sha = (git rev-parse --verify "refs/tags/$tag^{commit}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw "Cannot resolve tagged commit for $tag" }
+          Write-Output "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Output "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Output "sha=$sha" >> $env:GITHUB_OUTPUT
+          Write-Host "Verified tag $tag (version $version, commit $sha)"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release_ref.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checkout is the exact tagged commit
+        env:
+          TAG_SHA: ${{ steps.release_ref.outputs.sha }}
+          RELEASE_TAG: ${{ steps.release_ref.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:TAG_SHA) { throw "Checked-out commit $head is not $env:RELEASE_TAG at $env:TAG_SHA" }
+          Write-Host "Building $env:RELEASE_TAG from $head"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install pinned dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest pyinstaller==6.22.3
+
+      - name: Check curated tests are present
+        run: |
+          if (-not (Test-Path -LiteralPath 'tests' -PathType Container)) {
+            throw 'tests/ was not collected. Track the curated unit tests (git add -f) before releasing.'
+          }
+          $collected = @(Get-ChildItem -LiteralPath 'tests' -Recurse -File -Filter 'test_*.py')
+          if ($collected.Count -eq 0) {
+            throw 'No tracked tests/test_*.py files found; refusing to release without tests.'
+          }
+          Write-Host "Found $($collected.Count) test modules before pytest collection."
+
+      - name: Run offline unit tests (models not required)
+        run: python -m pytest -q -p no:cacheprovider --junitxml=pytest-results.xml
+
+      - name: Validate packaging inputs and Inno Setup availability
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m py_compile scripts/build_release.py scripts/check_dist.py scripts/smoke_portable.py
+          $isccCandidates = @()
+          if ($env:ISCC_PATH) { $isccCandidates += $env:ISCC_PATH }
+          $isccCommand = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if ($isccCommand) { $isccCandidates += $isccCommand.Source }
+          foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:LOCALAPPDATA 'Programs'))) {
+            if ($base) { $isccCandidates += (Join-Path $base 'Inno Setup 6\ISCC.exe') }
+          }
+          $iscc = $isccCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) {
+            throw 'Inno Setup 6 compiler was not found on the runner. Install it before enabling this release job; no installer was published.'
+          }
+          Write-Output "ISCC_PATH=$iscc" >> $env:GITHUB_ENV
+          Get-Item -LiteralPath $iscc | ForEach-Object { Write-Host "Using ISCC: $($_.FullName) ($($_.VersionInfo.ProductVersion))" }
+
+      - name: Test, build portable ZIP and installer, then write real SHA-256 checksums
+        env:
+          LANLISTEN_VERSION: ${{ steps.release_ref.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:ISCC_PATH) { throw 'ISCC_PATH was not resolved.' }
+          python scripts/build_release.py --version "$env:LANLISTEN_VERSION" --installer --iscc "$env:ISCC_PATH"
+          python scripts/check_dist.py release --installer --version "$env:LANLISTEN_VERSION"
+          python scripts/smoke_portable.py release
+
+      - name: Confirm expected assets and checksums before publication
+        id: assets
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.release_ref.outputs.version }}'
+          $tag = '${{ steps.release_ref.outputs.tag }}'
+          $names = @("LANlisten-Setup-$version.exe", "LANlisten-$version-windows-x64-portable.zip", 'SHA256SUMS.txt')
+          foreach ($name in $names) {
+            $item = Get-Item -LiteralPath (Join-Path 'release' $name) -ErrorAction Stop
+            if ($item.Length -le 0) { throw "Empty release asset: $name" }
+          }
+          $checksumLines = @(Get-Content -LiteralPath 'release/SHA256SUMS.txt' -Encoding utf8)
+          if ($checksumLines.Count -lt 2) { throw 'Checksum manifest is missing artifacts.' }
+          $artifactNames = @()
+          foreach ($line in $checksumLines) {
+            $parts = $line -split '  ', 2
+            if ($parts.Count -ne 2 -or $parts[0] -notmatch '^[0-9a-f]{64}$') { throw "Malformed checksum line: $line" }
+            $name = $parts[1]
+            if ($name -notin $names -and $name -notmatch '^LANlisten-Setup-.*\.bin$') { throw "Unexpected checksum entry: $name" }
+            $actual = (Get-FileHash -LiteralPath (Join-Path 'release' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $parts[0]) { throw "Checksum mismatch: $name" }
+            $artifactNames += $name
+          }
+          if ('LANlisten-Setup-' + $version + '.exe' -notin $artifactNames -or 'LANlisten-' + $version + '-windows-x64-portable.zip' -notin $artifactNames) { throw 'Required release artifact is missing from checksum manifest.' }
+          Write-Output "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Output ('asset_list=' + ($artifactNames -join ',')) >> $env:GITHUB_OUTPUT
+          Write-Host "Verified assets for $tag : $($artifactNames -join ', ')"
+
+      - name: Keep release candidate available for diagnostics (does not publish)
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-candidate-${{ github.run_id }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload audited assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release_ref.outputs.tag }}
+          ASSET_LIST: ${{ steps.assets.outputs.asset_list }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:RELEASE_TAG -or -not $env:ASSET_LIST) { throw 'Missing verified release metadata.' }
+          $files = @($env:ASSET_LIST -split ',' | ForEach-Object { Join-Path 'release' $_.Trim() })
+          if ($files.Count -lt 2) { throw 'Expected at least ZIP, installer and their checksums.' }
+          $ErrorActionPreference = 'Continue'
+          & gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json tagName 2>$null | Out-Null
+          $viewExit = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($viewExit -eq 0) {
+            throw "GitHub Release $($env:RELEASE_TAG) already exists. Refusing to overwrite or mix assets; verify it manually before retrying."
+          }
+          & gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --verify-tag --title "LANlisten $($env:RELEASE_TAG)" --generate-notes $files
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed; inspect the release before retrying.' }
+          Write-Host "Published GitHub Release $($env:RELEASE_TAG)."

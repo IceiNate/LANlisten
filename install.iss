@@ -1,6 +1,10 @@
 ; Inno Setup 6 script for the LANlisten installer
 #define MyAppName "LANlisten"
+; scripts/build_release.py passes /DMyAppVersion=... so the installer name,
+; registry uninstall entry and payload all use the same release version.
+#ifndef MyAppVersion
 #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "LANlisten"
 #define MyAppExeName "LANlisten.exe"
 
@@ -37,6 +41,14 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Name: "autostart"; Description: "开机自动启动 LANlisten"; GroupDescription: "附加任务:"; Flags: unchecked
 
 [Files]
+; Build first with scripts/build_release.py, or python -m PyInstaller --clean
+; --noconfirm LANlisten.spec. The default payload has NO bundled ASR weights:
+; models-asr is absent unless the build explicitly set LANLISTEN_BUNDLE_MODELS=1
+; (approved SenseVoice files only). The later license entries are optional so a
+; local smoke build works before legal review; a public release must include
+; the notices/licenses tracked for that release.
+; If a bundled variant was built, its files are under _internal\models-asr and
+; are copied by this same wildcard; the uninstaller removes _internal.
 Source: "dist\LANlisten\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Documentation shipped next to the executable. Every entry is optional at
@@ -72,3 +84,4 @@ Filename: "{app}\{#MyAppExeName}"; Description: "立即运行 {#MyAppName}"; Fla
 Type: filesandordirs; Name: "{app}\_internal"
 Type: filesandordirs; Name: "{app}\cuda"
 Type: filesandordirs; Name: "{app}\models"
+Type: filesandordirs; Name: "{app}\models-asr"

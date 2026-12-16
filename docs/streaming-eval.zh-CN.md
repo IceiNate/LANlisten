@@ -3,6 +3,13 @@
 评估日期：2026-12-06 ｜ 对象：本仓库（Python 3.12 + faster-whisper / sherpa-onnx / Ollama / Win32 overlay）
 实测硬件：16 GB 显存笔记本 GPU
 
+> **2026-12-16 后续状态（本文保留为设计基线，不再代表当前实现）**：Whisper 常驻
+> 路线的 L1 真增量原文已经接入，译文仍只在 VAD 句末整句生成；流式草稿不冒充终稿。
+> 固定音频的真实延迟、准确率与内存数据见
+> [benchmarks/README.md](benchmarks/README.md)。中文/粤语/日语仍走各自离线引擎，
+> 本页第 4.1 节所列 sherpa 流式模型尚未接入主路由；CPU 路线实测 RTF>4，
+> 因此运行时只保留句末整句识别，不挂逐字草稿。
+
 ---
 
 ## 一、结论（TL;DR）
