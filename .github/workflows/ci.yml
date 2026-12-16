@@ -101,6 +101,18 @@ jobs:
           # scripts/build_release.py stages the CUDA DLLs from site-packages/nvidia
           # and refuses to build the default `full` variant without all 17 DLLs.
           python -m pip install -r requirements-cuda.txt
+      - name: Fetch the optional speaker embedding model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx'
+          $url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/$name"
+          New-Item -ItemType Directory -Force -Path 'models-speaker' | Out-Null
+          curl.exe -L --fail --retry 3 -o "models-speaker/$name" $url
+          if ($LASTEXITCODE -ne 0) { throw 'speaker embedding model download failed' }
+          $item = Get-Item -LiteralPath "models-speaker/$name"
+          if ($item.Length -ne 28281165) { throw "speaker embedding model size mismatch: $($item.Length)" }
+
       - name: Build clean portable ZIP and verify default exclusions
         run: python scripts/build_release.py
       - name: Audit portable ZIP independently

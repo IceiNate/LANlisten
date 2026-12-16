@@ -81,3 +81,4 @@ docs/handoff-*.md
 
 # Local config with machine-specific paths
 settings.local.json
+models-speaker/

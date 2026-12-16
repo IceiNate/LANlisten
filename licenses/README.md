@@ -12,6 +12,7 @@ installed for the Windows x64 / CPython 3.12 build on 2026-12-16.
 | `libsndfile/soundfile-LICENSE` | python-soundfile BSD-3-Clause | `soundfile-0.14.0.dist-info/LICENSE` | `0dd2e411fed553ba891845077e5a32c5b726d1bbc46ff31a2118ae1ccf816752` |
 | `faster-whisper/LICENSE` | faster-whisper MIT | `faster_whisper-1.2.1.dist-info/LICENSE` | `af6798135e729f8aa6c853936d037dfdea449734d26b8ea6a89805fca758c0d5` |
 | `silero-vad/LICENSE` | Silero VAD MIT | https://github.com/snakers4/silero-vad/blob/master/LICENSE, fetched 2026-12-16 | see `Get-FileHash` |
+| `3dspeaker-campplus/LICENSE` | Apache-2.0 text (CAM++ speaker embedder) | https://www.apache.org/licenses/LICENSE-2.0.txt, fetched 2026-12-17 | `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` |
 
 The Silero VAD v6 ONNX asset is redistributed inside the unmodified
 faster-whisper wheel. Its MIT notice names the Silero Team; the wrapper's MIT

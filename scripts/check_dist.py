@@ -27,6 +27,9 @@ MANIFEST_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)$")
 RUNTIME_VAD = "LANlisten/_internal/faster_whisper/assets/silero_vad_v6.onnx"
 RUNTIME_DATASET = "LANlisten/_internal/onnxruntime/datasets/"
 WEIGHT_SUFFIXES = {".onnx", ".pt", ".pth", ".bin", ".ckpt", ".safetensors", ".gguf", ".mlmodel", ".tflite", ".h5", ".pb", ".npz", ".npy"}
+# The optional speaker embedder is the only ASR-adjacent weight permitted in the
+# default package; its name is pinned here so an accidental swap is caught.
+ALLOWED_SPEAKER_MODEL = "LANlisten/_internal/models-speaker/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 CUDA_RUNTIME_DLLS = {
     "cublas64_12.dll", "cublasLt64_12.dll", "nvblas64_12.dll",
     "cudnn64_9.dll", "cudnn_adv64_9.dll", "cudnn_cnn64_9.dll",
@@ -126,7 +129,7 @@ def check_zip(path: Path) -> tuple[str, str]:
             need("models-asr" not in lower, f"Default package contains a models-asr path: {name}")
             need(not name.startswith(RUNTIME_DATASET), f"ONNX Runtime datasets were collected unexpectedly: {name}")
             need(not any(p in (".git", ".github", ".venv", "__pycache__", ".pytest_cache") for p in parts), f"Development metadata in ZIP: {name}")
-            if (name != RUNTIME_VAD and Path(name).suffix.lower() in WEIGHT_SUFFIXES) or Path(name).name.lower() in {"model.bin", ".env"}:
+            if (name not in (RUNTIME_VAD, ALLOWED_SPEAKER_MODEL) and Path(name).suffix.lower() in WEIGHT_SUFFIXES) or Path(name).name.lower() in {"model.bin", ".env"}:
                 raise AuditError(f"Default package contains an unexpected weight or secret-like file: {name}")
         actual_cuda = {name[len("LANlisten/cuda/"):] for name in names if name.startswith("LANlisten/cuda/")}
         missing = sorted(required - set(names))

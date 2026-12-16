@@ -67,10 +67,30 @@ cuBLAS、cuDNN、CUDA Runtime、NVRTC 的 17 个运行时 DLL，缺一个
   `live.html` 齐全；工作集 817–2513 MB（载入阶段峰值 3186 MB），末段较首段
   −154 MB，GPU 占用 6.8–11.1 GB，线程与句柄数全程不增长。这是 GUI 采集链路，
   不是引擎级 `--loops` 浸泡。
-- 该次浸泡暴露一个缺口：`_internal/models-speaker` 未随包分发，模型目录也没有
-  下载入口，因此发布版的「说话人标签」实际不可用（日志为
-  `[live] 说话人模型不可用，暂不标注`）。补齐需要把该 ONNX 纳入打包审计白名单
-  并更新许可文本，或给模型向导增加下载项；本轮只记录，未修复。
+- **说话人模型随包**（原缺口已补）：`_internal/models-speaker/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`
+  （28,281,165 B，Apache-2.0，来自 sherpa-onnx 的 `speaker-recongition-models`
+  发布）由 `scripts/build_release.py` 的 `stage_speaker_model()` 校验大小与
+  sha256 后复制，`audit_build_tree()` 只放行这一个文件名；`ci.yml` 与
+  `release.yml` 在构建前用 curl 抓取，抓不到时构建仍成功（只打 NOTICE），
+  运行时标签自动关闭。实测：安装后播放 `zh.wav` 与 `test_ja_1.wav`，字幕库
+  `segments` 表出现 `speaker_id` `spk-2`/`spk-3`、`speaker_label`「说话人 2/3」。
+- **说话人标签不进纯文本导出**：标签只走 overlay 与字幕库；导出的
+  `transcript.txt/md` 没有说话人列（改名与编辑在字幕库/编辑器里做）。
+- **安装器不含模型权重**：装完只装运行时。首个会话前要么新建
+  `%APPDATA%\LANlisten\models`（`mklink /J` 指向已有权重），要么先跑
+  `python download_models.py --wizard`，否则日志报
+  `ModelNotInstalledError: 找不到 whisper large-v3 模型目录`。
+
+### 2026-12-17 低配档实测（CPU int8 small）
+
+隔离配置 `%APPDATA%\LANlisten\settings.json`：`asr_model=small`、`device=cpu`、
+`asr_compute_type=int8`、`asr_max_engines=2`、`speaker_labels=false`，
+`asr_model_dir` 指向 `models--Systran--faster-whisper-small/snapshots/536b0662…`。
+载入 0.9 s、引擎就绪 3.3 s。循环播放 `zh.wav` 与 `en.wav` 共 129.3 s，日志 24 条
+（zh 1 条、en 23 条）：en 的 ASR 平均 1.68 s（1.44–2.95）、端到端平均 4.23 s
+（峰值 8.47）；zh 单条 ASR 2.84 s、端到端 6.96 s。按音频时长折算 RTF 约为
+en 0.235 / zh 0.508。这只是参考值：本机是桌面 CPU，不代表低端笔记本或
+4 GB 级小机的上限，也不是多路并发下的结论。
 
 ## 构建环境与首次构建
 

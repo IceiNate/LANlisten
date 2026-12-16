@@ -47,6 +47,13 @@ RUNTIME_ONNX = {
 }
 RUNTIME_DATASET_PREFIX = "_internal/onnxruntime/datasets/"
 ASR_WEIGHT_SUFFIXES = {".onnx", ".bin", ".pt", ".pth", ".ckpt", ".safetensors", ".gguf"}
+# Optional speaker embedding model.  It is small enough to ship, but it lives
+# outside the repository (weights are not committed), so a build without it
+# keeps working and just loses the optional speaker labels.
+SPEAKER_MODEL_FILE = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+SPEAKER_MODEL_BYTES = 28281165
+SPEAKER_MODEL_SHA256 = "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+SPEAKER_SOURCE_DIR = ROOT / "models-speaker"
 # The portable app must work on a clean Windows machine with a GPU driver but
 # without a developer CUDA toolkit or the build venv.  CTranslate2 loads these
 # DLLs lazily, so a build missing them still loads and "warms up" (transcribe is
@@ -297,6 +304,13 @@ def audit_build_tree(bundle_models: bool, variant: str = "full") -> None:
         rel = path.relative_to(DIST).as_posix()
         parts = PurePosixPath(rel).parts
         lower = tuple(part.lower() for part in parts)
+        if "models-speaker" in lower:
+            index = lower.index("models-speaker")
+            if len(parts) != index + 2 or parts[index + 1] != SPEAKER_MODEL_FILE:
+                problems.append(f"unapproved speaker model file: {rel}")
+            elif path.stat().st_size != SPEAKER_MODEL_BYTES:
+                problems.append(f"speaker model has unexpected size: {rel}")
+            continue
         if "models-asr" in lower:
             index = lower.index("models-asr")
             if len(parts) < index + 3:
@@ -338,7 +352,33 @@ def audit_build_tree(bundle_models: bool, variant: str = "full") -> None:
         fail(f"{variant!r} portable CUDA payload contains unexpected DLLs: " + ", ".join(extra_cuda))
     if any(p.is_symlink() or p.stat().st_size == 0 for p in cuda_files.values()):
         fail("Portable CUDA runtime contains a symlink or empty DLL.")
-    print("Payload audit: OK (variant: %s; models-asr bundled: %s; only allowed lightweight runtime ONNX files present; CUDA runtime: %d DLLs)." % (variant, "SenseVoice only" if bundle_models else "none", len(cuda_files)))
+    speaker_present = (DIST / "_internal" / "models-speaker" / SPEAKER_MODEL_FILE).is_file()
+    print("Payload audit: OK (variant: %s; models-asr bundled: %s; speaker model: %s; CUDA runtime: %d DLLs)." % (
+        variant, "SenseVoice only" if bundle_models else "none",
+        "CAM++" if speaker_present else "not included", len(cuda_files)))
+
+
+def stage_speaker_model() -> None:
+    """Copy the optional CAM++ speaker embedder into _internal/models-speaker.
+
+    The ONNX lives in ``models-speaker/`` next to the repository (it is gitignored,
+    like the other weights).  Without it the build still works; speaker labels
+    then stay disabled and the log says the model is unavailable.
+    """
+    source = SPEAKER_SOURCE_DIR / SPEAKER_MODEL_FILE
+    if not source.is_file():
+        print("NOTICE: no speaker model in models-speaker/; this build ships without optional speaker labels.")
+        return
+    if source.stat().st_size != SPEAKER_MODEL_BYTES:
+        fail(f"speaker model has unexpected size: {source.stat().st_size} bytes, expected {SPEAKER_MODEL_BYTES}")
+    digest = sha256_file(source)
+    if digest != SPEAKER_MODEL_SHA256:
+        fail(f"speaker model sha256 mismatch: {digest}, expected {SPEAKER_MODEL_SHA256}")
+    target_dir = DIST / "_internal" / "models-speaker"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / SPEAKER_MODEL_FILE
+    shutil.copy2(source, target)
+    print(f"Staged speaker embedding model: {target.relative_to(DIST)} ({SPEAKER_MODEL_BYTES} bytes)")
 
 
 def stage_cuda_runtime(variant: str = "full") -> None:
@@ -458,6 +498,7 @@ def build_portable(bundle_models: bool, variant: str = "full") -> None:
             shutil.rmtree(path)
     RELEASE.mkdir(parents=True, exist_ok=True)
     run_checked([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--log-level", "WARN", str(SPEC)], env=env)
+    stage_speaker_model()
     stage_cuda_runtime(variant)
     audit_build_tree(bundle_models, variant)
 

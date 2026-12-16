@@ -133,6 +133,18 @@ jobs:
           Write-Output "ISCC_PATH=$iscc" >> $env:GITHUB_ENV
           Get-Item -LiteralPath $iscc | ForEach-Object { Write-Host "Using ISCC: $($_.FullName) ($($_.VersionInfo.ProductVersion))" }
 
+      - name: Fetch the optional speaker embedding model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx'
+          $url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/$name"
+          New-Item -ItemType Directory -Force -Path 'models-speaker' | Out-Null
+          curl.exe -L --fail --retry 3 -o "models-speaker/$name" $url
+          if ($LASTEXITCODE -ne 0) { throw 'speaker embedding model download failed' }
+          $item = Get-Item -LiteralPath "models-speaker/$name"
+          if ($item.Length -ne 28281165) { throw "speaker embedding model size mismatch: $($item.Length)" }
+
       - name: Test, build portable ZIP and installer, then write real SHA-256 checksums
         env:
           LANLISTEN_VERSION: ${{ steps.release_ref.outputs.version }}

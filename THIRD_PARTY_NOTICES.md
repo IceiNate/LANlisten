@@ -102,6 +102,18 @@ excludes the `datasets` directory from ONNX Runtime's Python package (those are
 small sample/test graphs, not product models). No Whisper, SenseVoice or
 ja-en/ReazonSpeech inference weights are bundled by default.
 
+### Optional: speaker embedding model (CAM++ / 3D-Speaker)
+
+`_internal\models-speaker\3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`
+(28,281,165 bytes, 192-dim embeddings) is the optional speaker embedder used for
+speaker labels. Upstream: k2-fsa/sherpa-onnx release
+`speaker-recongition-models`, model by the 3D-Speaker project
+(https://github.com/modelscope/3D-Speaker), Apache-2.0. `scripts/build_release.py`
+ships it only when `models-speaker\` holds the file (the GitHub workflows fetch
+it before building); without it speaker labels stay disabled. License text:
+`licenses\3dspeaker-campplus\LICENSE`. Attribution: keep the model name and the
+Apache-2.0 text when redistributing.
+
 ### Opt-in only: downloadable ASR weights
 
 The default `LANLISTEN_BUNDLE_MODELS` setting is `0`. The build script sets it
