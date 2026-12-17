@@ -63,7 +63,7 @@ jobs:
         run: python -m pytest -q -p no:cacheprovider --junitxml=pytest-results.xml
       - name: Upload unit test report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: unit-test-report-${{ github.run_id }}
           path: pytest-results.xml
@@ -120,7 +120,7 @@ jobs:
       - name: Smoke-launch extracted portable ZIP without models
         run: python scripts/smoke_portable.py release
       - name: Upload checked preview package and checksum
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: LANlisten-windows-preview-${{ github.run_id }}
           path: |

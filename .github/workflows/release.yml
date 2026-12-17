@@ -195,7 +195,7 @@ jobs:
           Write-Host "Verified assets for $tag : $($artifactNames -join ', ')"
 
       - name: Keep release candidate available for diagnostics (does not publish)
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: windows-release-candidate-${{ github.run_id }}
           path: release/*
