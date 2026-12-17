@@ -39,7 +39,7 @@ jobs:
     steps:
       # The first checkout supplies authenticated repository metadata. It is
       # not used to build a manual dispatch: resolve the tag before checkout.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -64,7 +64,7 @@ jobs:
           Write-Output "sha=$sha" >> $env:GITHUB_OUTPUT
           Write-Host "Verified tag $tag (version $version, commit $sha)"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ steps.release_ref.outputs.sha }}
           fetch-depth: 1
@@ -80,7 +80,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $head -ne $env:TAG_SHA) { throw "Checked-out commit $head is not $env:RELEASE_TAG at $env:TAG_SHA" }
           Write-Host "Building $env:RELEASE_TAG from $head"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           architecture: x64
@@ -195,7 +195,7 @@ jobs:
           Write-Host "Verified assets for $tag : $($artifactNames -join ', ')"
 
       - name: Keep release candidate available for diagnostics (does not publish)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: windows-release-candidate-${{ github.run_id }}
           path: release/*

@@ -33,8 +33,8 @@ jobs:
       PYTHONIOENCODING: "utf-8"
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           architecture: x64
@@ -63,7 +63,7 @@ jobs:
         run: python -m pytest -q -p no:cacheprovider --junitxml=pytest-results.xml
       - name: Upload unit test report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: unit-test-report-${{ github.run_id }}
           path: pytest-results.xml
@@ -82,8 +82,8 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           architecture: x64
@@ -120,7 +120,7 @@ jobs:
       - name: Smoke-launch extracted portable ZIP without models
         run: python scripts/smoke_portable.py release
       - name: Upload checked preview package and checksum
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: LANlisten-windows-preview-${{ github.run_id }}
           path: |
