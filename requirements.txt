@@ -2,8 +2,8 @@
 # Install with:  .venv\Scripts\pip install -r requirements.txt
 
 faster-whisper==1.2.1
-ctranslate2==4.9.2
-sherpa-onnx==2.0.3
+ctranslate2==4.9.3
+sherpa-onnx==2.0.4
 soundcard==0.4.6
 soundfile==0.14.0
 pystray==0.19.5
